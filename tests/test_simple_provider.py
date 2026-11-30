@@ -883,3 +883,66 @@ def test_coach_tools_advertise_and_enforce_exact_page_bounds(project):
         if name == "labgoblin_read_evidence":
             assert len(json.loads(accepted.text_result_for_llm)["text"]) == maximum
             assert json.loads(accepted.text_result_for_llm)["next_offset"] == maximum
+
+
+def test_transient_capi_connection_reset_retries_in_session_and_preserves_prompt_count(project, ledger, monkeypatch):
+    from labgoblin.runtime import usage_record
+    monkeypatch.setattr(provider, "MODEL_RETRY_DELAYS", (0.05, 0.05))
+    monkeypatch.setattr(provider, "MODEL_ERROR_IDLE_SECONDS", 0.5)
+    envelope = arm(project, ledger, coach=True)
+    orig_send = FakeSession.send
+    calls = {"researcher": 0}
+    capi_reset_msg = (
+        "Execution failed: Failed to get response from the AI model; retried 5 times (total retry wait time: 23.00 seconds) "
+        "Last error: Failed native model HTTP request: error sending request for url "
+        "(https://api.enterprise.githubcopilot.com/chat/completions): client error (SendRequest): "
+        "connection error: An existing connection was forcibly closed by the remote host. (os error 10054)"
+    )
+
+    async def flaky_send(self, prompt):
+        if self.options["session_id"] == str(__import__("uuid").UUID(envelope.id)):
+            calls["researcher"] += 1
+            if calls["researcher"] == 1:
+                self.prompts.append(prompt)
+                self.used += 10 * credits.NANO
+                self.event("assistant.turn_start")
+                self.event("session.error", message=capi_reset_msg, error_type="network")
+                self.event("session.idle")
+                return
+        await orig_send(self, prompt)
+
+    monkeypatch.setattr(FakeSession, "send", flaky_send)
+    result, clients, outcome = exercise(envelope, [{}, {"decision": "accept"}, {"decision": "accept"}])
+    assert result == 0 and outcome["status"] == "completed", outcome
+    assert calls["researcher"] == 3
+    retry_rec = read_json(Path(envelope.root) / "sessions" / "researcher" / "transient-retry-1-1.json")
+    assert "os error 10054" in retry_rec["error"] and retry_rec["prompt"] == 1 and retry_rec["attempt"] == 1
+    validated = usage_record(envelope, complete=True)
+    researcher_usage = next(s for s in validated["sessions"] if s["role"] == "researcher")
+    assert researcher_usage["prompts"] == 2
+    assert validated["totalNanoAiu"] == 50 * credits.NANO
+
+
+def test_exhausted_transient_capi_retries_still_fail_closed(project, ledger, monkeypatch):
+    monkeypatch.setattr(provider, "MODEL_RETRY_DELAYS", (0.02, 0.02))
+    monkeypatch.setattr(provider, "MODEL_ERROR_IDLE_SECONDS", 0.3)
+    envelope = arm(project, ledger)
+    capi_reset_msg = (
+        "Execution failed: Failed to get response from the AI model; Last error: "
+        "Failed native model HTTP request: connection error: os error 10054"
+    )
+
+    async def always_reset(self, prompt):
+        self.prompts.append(prompt)
+        self.used += 5 * credits.NANO
+        self.event("session.error", message=capi_reset_msg, error_type="network")
+        self.event("session.idle")
+
+    monkeypatch.setattr(FakeSession, "send", always_reset)
+    result, clients, outcome = exercise(envelope, [{}])
+    assert result == 1 and outcome["status"] == "failed"
+    assert "os error 10054" in outcome["reason"]
+    assert len(clients[0].session.prompts) == 3
+    assert (Path(envelope.root) / "sessions" / "researcher" / "transient-retry-1-2.json").exists()
+    assert read_json(Path(envelope.root) / "usage.json")["complete"] is True
+

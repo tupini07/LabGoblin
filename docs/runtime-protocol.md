@@ -147,6 +147,12 @@ contention; no availability guarantee or automatic retry is implied.
 All operations have a hard deadline. SDK shutdown grace fits inside it. Rotating
 stdout/stderr spools continue draining after retention fills; log pressure cannot
 disable cancellation or the deadline. Truncation and stream errors are explicit.
+When an upstream model HTTP transport/5xx/429 failure surfaces via `session.error`
+and the session settles cleanly to `session.idle` within 5 seconds, `Session.ask`
+performs up to five bounded backoff retries (15–180s, inside the session deadline
+and credit allowance) on the same session without inflating logical prompt counts,
+recording each retry under `transient-retry-<prompt>-<attempt>.json`; non-idle,
+quota/limit, hook, and local storage errors still fail closed immediately.
 
 The process heartbeat and live usage/event-manifest progress snapshots are
 diagnostic, not ownership leases or final accounting. On Windows, bounded

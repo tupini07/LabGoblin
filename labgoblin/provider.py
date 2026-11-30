@@ -24,6 +24,44 @@ GRACE_SECONDS = 30
 CLOSURE_CRITIC_SECONDS = 2 * 60 * 60
 ADJUDICATION_SECONDS = 10 * 60
 MAX_EVENT_BYTES = 1024 * 1024
+MODEL_RETRY_DELAYS = (15.0, 30.0, 60.0, 120.0, 180.0)
+MODEL_ERROR_IDLE_SECONDS = 5.0
+_TRANSIENT_MODEL_MARKERS = (
+    "failed to get response from the ai model",
+    "failed native model http request",
+)
+_TRANSIENT_CAUSE_MARKERS = (
+    "connection error",
+    "os error 10054",
+    "os error 10060",
+    "os error 10053",
+    "etimedout",
+    "econnreset",
+    "econnrefused",
+    "enotfound",
+    "eai_again",
+    "timed out",
+    "timeout",
+    "broken pipe",
+    "incomplete message",
+    "502",
+    "503",
+    "504",
+    "520",
+    "522",
+    "524",
+    "429",
+    "rate limit",
+    "overloaded",
+    "temporarily unavailable",
+)
+
+
+def is_transient_model_error(message: str, *, is_limit: bool = False) -> bool:
+    if is_limit or not message:
+        return False
+    low = message.lower()
+    return any(m in low for m in _TRANSIENT_MODEL_MARKERS) and any(c in low for c in _TRANSIENT_CAUSE_MARKERS)
 
 
 def error_details(stage, error):
@@ -176,7 +214,7 @@ class Session:
             self.observed_turn = True
         if kind == "assistant.message" and data.content:
             self.answer = data.content
-        if kind == "session.idle" and (self.observed_turn or self.aborting):
+        if kind == "session.idle" and (self.observed_turn or self.aborting or bool(self.failure)):
             self.idle.set()
         if (self.checkins and self.checkins.active_hook_id and not self.aborting
                 and kind in ("assistant.turn_start", "session.idle")):
@@ -418,28 +456,38 @@ class Session:
             idea_delivery.submitted(self.turns, prompt)
         if closure_delivery is not None:
             closure_delivery.submitted(self.turns, prompt)
+        transient_retries = 0
         last_metrics = 0
-        while not self.idle.is_set() or self.supervisor:
-            if (Path(self.envelope.root) / "cancel").exists():
-                raise StopRequested("cancelled", "Operator cancellation requested")
-            if time.monotonic() >= self.deadline - GRACE_SECONDS:
-                raise StopRequested("timed_out", f"{self.role} session deadline approaching; retaining shutdown time")
-            if self.failure or self.limit_reached:
-                raise StopRequested("budget_exhausted" if (self.failure_is_limit or not self.failure) else "failed",
-                                    self.failure or "Provider session credit limit reached")
-            if self.supervisor:
-                due = self.supervisor.request_due()
-                if self.idle.is_set() and (not due or await self.supervisor.drained()):
-                    break
-            if time.monotonic() - last_metrics >= 10:
-                try:
-                    await self.metrics()
-                except (OSError, RuntimeError, TimeoutError) as error:
-                    print(f"Progress usage unavailable; final settlement is still required: {error}",
-                          file=sys.stderr, flush=True)
-                checkpoint()
-                last_metrics = time.monotonic()
-            await asyncio.sleep(0.2)
+        while True:
+            while not self.idle.is_set() or self.supervisor:
+                if (Path(self.envelope.root) / "cancel").exists():
+                    raise StopRequested("cancelled", "Operator cancellation requested")
+                if time.monotonic() >= self.deadline - GRACE_SECONDS:
+                    raise StopRequested("timed_out", f"{self.role} session deadline approaching; retaining shutdown time")
+                if self.failure or self.limit_reached:
+                    if await self._retry_transient_model_error(transient_retries, checkpoint):
+                        transient_retries += 1
+                        continue
+                    raise StopRequested("budget_exhausted" if (self.failure_is_limit or not self.failure) else "failed",
+                                        self.failure or "Provider session credit limit reached")
+                if self.supervisor:
+                    due = self.supervisor.request_due()
+                    if self.idle.is_set() and (not due or await self.supervisor.drained()):
+                        break
+                if time.monotonic() - last_metrics >= 10:
+                    try:
+                        await self.metrics()
+                    except (OSError, RuntimeError, TimeoutError) as error:
+                        print(f"Progress usage unavailable; final settlement is still required: {error}",
+                              file=sys.stderr, flush=True)
+                    checkpoint()
+                    last_metrics = time.monotonic()
+                await asyncio.sleep(0.2)
+            if (self.failure and not self.limit_reached
+                    and await self._retry_transient_model_error(transient_retries, checkpoint)):
+                transient_retries += 1
+                continue
+            break
         self.waiting = False
         answer = self.answer
         publish_bytes(self.directory / f"answer-{self.turns}.txt", answer.encode("utf-8"))
@@ -457,6 +505,69 @@ class Session:
         if not answer.strip() and self.role == "researcher":
             raise RuntimeError("Copilot ended without a final response")
         return answer
+
+    async def _retry_transient_model_error(self, retries: int, checkpoint) -> bool:
+        if (self.limit_reached or self.aborting or retries >= len(MODEL_RETRY_DELAYS)
+                or not is_transient_model_error(self.failure, is_limit=self.failure_is_limit)
+                or self.consultation_call_id is not None
+                or (self.checkins and self.checkins.active_hook_id)):
+            return False
+        idle_deadline = min(time.monotonic() + MODEL_ERROR_IDLE_SECONDS, self.deadline - GRACE_SECONDS)
+        while not self.idle.is_set() and time.monotonic() < idle_deadline:
+            if (Path(self.envelope.root) / "cancel").exists() or self.limit_reached or self.failure_is_limit:
+                return False
+            await asyncio.sleep(0.1)
+        if not self.idle.is_set():
+            return False
+        try:
+            await self.metrics()
+        except (OSError, RuntimeError, TimeoutError):
+            pass
+        checkpoint()
+        if self.limit_reached or (self.allowance is not None
+                                  and self.allowance - credits.usage_nano(self.usage) < credits.MIN_SESSION):
+            return False
+        delay = float(MODEL_RETRY_DELAYS[retries])
+        if time.monotonic() + delay >= self.deadline - GRACE_SECONDS:
+            return False
+        attempt = retries + 1
+        prior_error = self.failure
+        publish_json(self.directory / f"transient-retry-{self.turns}-{attempt}.json", {
+            "run_id": self.envelope.id, "envelope_digest": self.envelope.digest,
+            "session_id": self.id, "role": self.role, "prompt": self.turns,
+            "attempt": attempt, "delay_seconds": delay, "error": prior_error, "at": time.time(),
+        })
+        print(f"Transient model HTTP error on {self.role} prompt {self.turns} (attempt {attempt}/{len(MODEL_RETRY_DELAYS)}); "
+              f"retrying in {delay:.1f}s: {prior_error}", file=sys.stderr, flush=True)
+        wake_at = time.monotonic() + delay
+        while time.monotonic() < wake_at:
+            if (Path(self.envelope.root) / "cancel").exists():
+                raise StopRequested("cancelled", "Operator cancellation requested during transient model retry backoff")
+            if time.monotonic() >= self.deadline - GRACE_SECONDS:
+                raise StopRequested("timed_out", f"{self.role} session deadline approaching during transient model retry backoff")
+            await asyncio.sleep(min(0.2, max(0.0, wake_at - time.monotonic())))
+        if self.role == "researcher":
+            recovery = (
+                "A transient upstream model connection error interrupted your previous turn. "
+                "Inspect your current session and workspace state and continue from where you left off "
+                "without repeating already-completed work."
+            )
+            if self.supervisor:
+                notice = self.supervisor.notice("researcher_prompt")
+                if notice:
+                    recovery += "\n\n" + notice
+        else:
+            recovery = (
+                "A transient upstream model connection error interrupted your previous turn. "
+                "Complete your pending response now (recording any still-unrecorded required tool decision, "
+                "without repeating an already-recorded decision)."
+            )
+        publish_bytes(self.directory / f"transient-retry-{self.turns}-{attempt}-prompt.txt", recovery.encode("utf-8"))
+        self.idle.clear()
+        self.observed_turn = False
+        self.failure, self.answer, self.failure_is_limit = "", "", False
+        await self.bounded(self.session.send(recovery))
+        return True
 
     async def set_allowance(self, allowance):
         if self.waiting or not self.idle.is_set() or self.limit_reached:
