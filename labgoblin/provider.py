@@ -14,7 +14,7 @@ import uuid
 
 from labgoblin import checkins, consultation, credits, guidance
 from labgoblin.config import Config
-from labgoblin.protocol import LaunchEnvelope, table, text
+from labgoblin.protocol import LaunchEnvelope, integer, table, text
 from labgoblin.session_log import EventLog, page
 from labgoblin.storage import atomic_json, canonical, digest, excluded_name, progress_json, publish_bytes, publish_json, read_json
 
@@ -82,10 +82,14 @@ def capabilities():
     from copilot.rpc import SessionUpdateExecutionOptions, SessionUpdateOptionsParams
     required = {"execution", "tools", "events", "hooks", "permissions", "instructions", "extensions",
                 "enable_config_discovery", "inference", "cloud"}
+    resume_required = (required - {"cloud"}) | {"continue_pending_work"}
     missing = required - set(inspect.signature(CopilotClient.create_session).parameters)
-    if (missing or "execution" not in inspect.signature(SessionUpdateOptionsParams).parameters
+    resume_missing = (resume_required - set(inspect.signature(CopilotClient.resume_session).parameters)
+                      if hasattr(CopilotClient, "resume_session") else resume_required)
+    if (missing or resume_missing
+            or "execution" not in inspect.signature(SessionUpdateOptionsParams).parameters
             or "limits" not in inspect.signature(SessionUpdateExecutionOptions).parameters):
-        raise ValueError(f"Installed Copilot SDK lacks required controls: {sorted(missing)}")
+        raise ValueError(f"Installed Copilot SDK lacks required controls: {sorted(missing | resume_missing)}")
     return {"command": [executable()], "sdk_controls": "available"}
 
 
@@ -94,9 +98,9 @@ def client_for(envelope, *, coach=False):
     from labgoblin.supervisor import TASK_WAIT_SECONDS
     prompt = read_json(Path(envelope.root) / "prompt.json")
     command = prompt["provider_command"]
-    environment = None
+    environment = dict(os.environ) if "COPILOT_HOME" in os.environ else None
     if not coach and prompt.get("supervisor_review") is not None:
-        environment = {**os.environ, "COPILOT_TASK_WAIT_TIMEOUT_SECONDS": str(TASK_WAIT_SECONDS)}
+        environment = {**(environment or os.environ), "COPILOT_TASK_WAIT_TIMEOUT_SECONDS": str(TASK_WAIT_SECONDS)}
     return CopilotClient(
         runtime=RuntimeConnection.for_spawned_stdio(
             path=command[0], args=[*command[1:], *FLAGS], working_directory=envelope.project,
@@ -145,12 +149,15 @@ def validate_model(models, model_id, effort, purpose, *, images=False):
 
 
 class Session:
-    def __init__(self, envelope, role, session_id, allowance, client, deadline, *, purpose=None):
+    def __init__(self, envelope, role, session_id, allowance, client, deadline, *, purpose=None, resumed_from=None):
         self.envelope, self.role, self.id, self.allowance = envelope, role, session_id, allowance
         self.client, self.deadline = client, deadline
         self.config = Config.parse(envelope.config, frozen=True)
         self.purpose = purpose if purpose is not None else ("coach" if role.startswith("coach-") else role)
         self.model = self.config.model_for(self.purpose)
+        self.resumed_from = resumed_from
+        self.baseline_nano = (integer(resumed_from["baseline_nano"], "preserved session baseline nano", zero=True)
+                              if resumed_from is not None else 0)
         self.model_snapshot = {}
         self.session = None
         self.idle = asyncio.Event()
@@ -186,7 +193,27 @@ class Session:
             "role": role, "allowance_nano": allowance, "purpose": self.purpose,
             "requested_model": self.model, "requested_reasoning_effort": self.config.reasoning_effort,
             "event_log_version": 1,
+            **({"preserved_session": resumed_from} if resumed_from is not None else {}),
         })
+
+    def _execution_usage(self, raw):
+        raw_nano = credits.usage_nano(raw)
+        if raw_nano < self.baseline_nano:
+            raise ValueError("Copilot cumulative session usage is below the preserved session baseline")
+        if self.resumed_from is None:
+            return raw
+        return {
+            **raw,
+            "totalNanoAiu": raw_nano - self.baseline_nano,
+            "sessionBaselineNanoAiu": self.baseline_nano,
+            "sessionCumulativeNanoAiu": raw_nano,
+        }
+
+    def _zero_usage(self, basis):
+        value = {"totalNanoAiu": 0, "basis": basis}
+        if self.resumed_from is not None:
+            value.update(sessionBaselineNanoAiu=self.baseline_nano, sessionCumulativeNanoAiu=self.baseline_nano)
+        return value
 
     async def bounded(self, awaitable, seconds=10):
         from copilot import JsonRpcError
@@ -240,7 +267,8 @@ class Session:
             raise
         self.events_bytes = self.events.total_bytes
         self.events_truncated = bool(self.events.omitted)
-        if kind in ("session.start", "session.shutdown"):
+        opening = "session.resume" if self.resumed_from is not None else "session.start"
+        if kind in (opening, "session.shutdown"):
             previous = self.terminal_events.get(kind)
             self.terminal_events[kind] = {
                 "count": 2 if previous else 1,
@@ -282,6 +310,8 @@ class Session:
             "hooks": {"enable_repository_hooks": False, "handlers": {
                 "on_pre_tool_use": self.checkins.before_tool if self.checkins else research_guard}},
         }
+        if "COPILOT_HOME" in os.environ:
+            options["config_directory"] = os.environ["COPILOT_HOME"]
         permission_mode = "manual" if restricted else "allow-all"
         if tools is not None:
             options["tools"]["definitions"] = tools
@@ -308,17 +338,31 @@ class Session:
             options["hooks"]["handlers"] = {"on_pre_tool_use": guard}
             if audit is not None:
                 options["hooks"]["handlers"].update(on_post_tool_use=audit.after_web, on_post_tool_use_failure=audit.after_web)
-        self.session = await self.bounded(self.client.create_session(
-            session_id=self.id, working_directory=self.envelope.project,
-            model=self.model, inference={"reasoning_effort": config.reasoning_effort}, cloud=None,
-            execution={"limits": None if self.allowance is None else {"max_ai_credits": float(credits.argument(self.allowance))}},
-            events={"streaming": True, "include_sub_agent_streaming_events": False, "on_event": self.event},
-            # The verified runtime mode handles ordinary tools. A request still requiring
-            # approval (including managed policy) has no human approver in an owned session.
-            permissions={"on_request": lambda request, context: (
-                PermissionDecisionDeniedByRules(rules=[]) if restricted else PermissionDecisionUserNotAvailable())},
-            **options,
-        ), 30)
+        sdk_limit_nano = None if self.allowance is None else self.baseline_nano + self.allowance
+        execution_limits = None if sdk_limit_nano is None else {"max_ai_credits": float(credits.argument(sdk_limit_nano))}
+        events_config = {"streaming": True, "include_sub_agent_streaming_events": False, "on_event": self.event}
+        # The verified runtime mode handles ordinary tools. A request still requiring
+        # approval (including managed policy) has no human approver in an owned session.
+        permission_handlers = {"on_request": lambda request, context: (
+            PermissionDecisionDeniedByRules(rules=[]) if restricted else PermissionDecisionUserNotAvailable())}
+        if self.resumed_from is not None:
+            if self.role != "researcher" or restricted:
+                raise ValueError("Only the owned researcher session may preserve conversation state")
+            self.session = await self.bounded(self.client.resume_session(
+                self.id, continue_pending_work=False, working_directory=self.envelope.project,
+                model=self.model, inference={"reasoning_effort": config.reasoning_effort},
+                execution={"limits": execution_limits}, events=events_config,
+                permissions=permission_handlers, **options,
+            ), 30)
+            if getattr(self.session, "session_id", self.id) != self.id:
+                raise RuntimeError("Copilot resumed a different session identity than requested")
+        else:
+            self.session = await self.bounded(self.client.create_session(
+                session_id=self.id, working_directory=self.envelope.project,
+                model=self.model, inference={"reasoning_effort": config.reasoning_effort}, cloud=None,
+                execution={"limits": execution_limits}, events=events_config,
+                permissions=permission_handlers, **options,
+            ), 30)
         privacy = (await self.bounded(self.session.rpc.remote.enable(
             RemoteEnableRequest(mode=RemoteSessionMode.OFF)))).to_dict()
         if privacy.get("started") is not False or privacy.get("remoteSteerable") is not False:
@@ -333,7 +377,10 @@ class Session:
         await self.verify_model()
         await self.metrics()
         if credits.usage_nano(self.usage) != 0:
-            raise ValueError("A fresh owned session unexpectedly has prior credit usage")
+            raise ValueError(
+                "Preserved researcher session usage changed outside LabGoblin; start a fresh session"
+                if self.resumed_from is not None else
+                "A fresh owned session unexpectedly has prior credit usage")
         if restricted or verify_tools:
             await self.bounded(self.session.rpc.tools.initialize_and_validate())
             metadata = (await self.bounded(self.session.rpc.tools.get_current_metadata())).to_dict()
@@ -364,7 +411,8 @@ class Session:
 
     async def metrics(self):
         async with self.metrics_lock:
-            value = (await self.bounded(self.session.rpc.usage.get_metrics())).to_dict()
+            raw = (await self.bounded(self.session.rpc.usage.get_metrics())).to_dict()
+            value = self._execution_usage(raw)
             amount = credits.usage_nano(value)
             if self.usage is not None and amount < credits.usage_nano(self.usage):
                 raise ValueError("Copilot credit usage decreased within an owned session")
@@ -386,10 +434,11 @@ class Session:
                    if self.terminal_usage_evidence is not None else {})}
 
     def recover_terminal_usage(self):
+        opening = "session.resume" if self.resumed_from is not None else "session.start"
         if any(self.terminal_events.get(kind, {}).get("count") != 1
-               for kind in ("session.start", "session.shutdown")):
+               for kind in (opening, "session.shutdown")):
             raise ValueError("Terminal usage requires one exact session start and shutdown")
-        start_sequence = self.terminal_events["session.start"]["sequence"]
+        start_sequence = self.terminal_events[opening]["sequence"]
         end_sequence = self.terminal_events["session.shutdown"]["sequence"]
         if not self.events.closed or not start_sequence < end_sequence == self.events.seen - 1:
             raise ValueError("Terminal usage requires the final event in a sealed owned log")
@@ -409,20 +458,29 @@ class Session:
 
         start, start_reference = retained(start_sequence)
         end, end_reference = retained(end_sequence)
-        if start.get("type") != "session.start" or end.get("type") != "session.shutdown":
+        if start.get("type") != opening or end.get("type") != "session.shutdown":
             raise ValueError("Terminal usage event types do not match their owned sequence")
         initial, final = table(start.get("data"), "session start"), table(end.get("data"), "session shutdown")
-        started = datetime.fromisoformat(text(initial.get("startTime"), "session start time"))
-        if (initial.get("sessionId") != self.id or started.utcoffset() is None
-                or round(started.timestamp() * 1000) != final.get("sessionStartTime")
-                or final.get("shutdownType") != "routine"
-                or not self.model_snapshot.get("modelId")
-                or final.get("currentModel") != self.model_snapshot.get("modelId")):
-            raise ValueError("Terminal usage does not match the owned session start, model and routine shutdown")
-        amount = credits.usage_nano(final)
+        if self.resumed_from is not None:
+            resumed = datetime.fromisoformat(text(initial.get("resumeTime"), "session resume time"))
+            if (initial.get("alreadyInUse") is not False or resumed.utcoffset() is None
+                    or final.get("shutdownType") != "routine"
+                    or not self.model_snapshot.get("modelId")
+                    or final.get("currentModel") != self.model_snapshot.get("modelId")):
+                raise ValueError("Terminal usage does not match the owned session resume, model and routine shutdown")
+        else:
+            started = datetime.fromisoformat(text(initial.get("startTime"), "session start time"))
+            if (initial.get("sessionId") != self.id or started.utcoffset() is None
+                    or round(started.timestamp() * 1000) != final.get("sessionStartTime")
+                    or final.get("shutdownType") != "routine"
+                    or not self.model_snapshot.get("modelId")
+                    or final.get("currentModel") != self.model_snapshot.get("modelId")):
+                raise ValueError("Terminal usage does not match the owned session start, model and routine shutdown")
+        normalized = self._execution_usage(final)
+        amount = credits.usage_nano(normalized)
         if self.usage is not None and amount < credits.usage_nano(self.usage):
             raise ValueError("Terminal credit usage is below the retained partial lower bound")
-        self.usage = final
+        self.usage = normalized
         self.terminal_usage_evidence = {"start": start_reference, "shutdown": end_reference}
         self.complete = True
         try:
@@ -591,13 +649,16 @@ class Session:
         if (self.allowance is None or type(allowance) is not int
                 or allowance < credits.MIN_SESSION or allowance <= used):
             raise ValueError("A finite cumulative allowance must leave known unspent credits")
+        sdk_allowance = self.baseline_nano + allowance
         update = SessionUpdateOptionsParams(execution=SessionUpdateExecutionOptions(
-            limits=SessionLimitsConfig(max_ai_credits=float(credits.argument(allowance)))))
+            limits=SessionLimitsConfig(max_ai_credits=float(credits.argument(sdk_allowance)))))
         started = time.monotonic()
         operation = {
             "operation": "session.options.update", "run_id": self.envelope.id, "session_id": self.id,
             "previous_nano": self.allowance,
             "new_nano": allowance, "reported_session_nano": used,
+            **({"sdk_session_limit_nano": sdk_allowance, "session_baseline_nano": self.baseline_nano}
+               if self.resumed_from is not None else {}),
             "reason": reason, "tool_call_id": tool_call_id,
             **({"hook_id": hook_id} if hook_id is not None else {}),
             "started_at": time.time(), "remaining_seconds": max(0, self.deadline - started),
@@ -639,7 +700,7 @@ class Session:
                 stage = "settle supervisor task wait"
                 self.complete = False
                 await self.supervisor.close()
-            if self.session is not None:
+            if self.session is not None and (self.sent or self.resumed_from is None):
                 if self.sent and not self.idle.is_set():
                     self.aborting = True
                     self.idle.clear()
@@ -654,10 +715,10 @@ class Session:
                 stage = "publish final usage"
                 publish_json(self.directory / "usage.json", self.record(best_effort_log=True))
             elif not self.sent:
-                self.usage = {"totalNanoAiu": 0, "basis": "Owned driver failed before sending any prompt"}
+                self.usage = self._zero_usage("Owned driver failed before sending any prompt")
                 self.complete = True
                 stage = "publish proven zero usage"
-                publish_json(self.directory / "usage.json", self.record())
+                publish_json(self.directory / "usage.json", self.record(best_effort_log=True))
         except (OSError, ValueError, RuntimeError, ExceptionGroup) as error:
             primary = error
             failures.append(error_details(stage, error))
@@ -1160,8 +1221,9 @@ async def drive(envelope, deadline, *, client_factory=client_for):
     if consultations:
         consultations.operator_ideas = inbox
     research_allowance = None if allowance is None else allowance - (credits.COACH_RESERVE if config.coach else 0)
-    researcher = Session(envelope, "researcher", str(uuid.UUID(envelope.id)), research_allowance,
-                         client_factory(envelope), deadline)
+    preserved = supervisor.preserved_binding(envelope, prompt)
+    researcher = Session(envelope, "researcher", supervisor.researcher_session_id(envelope, prompt),
+                         research_allowance, client_factory(envelope), deadline, resumed_from=preserved)
     sessions.append(researcher)
     if appointment:
         researcher.supervisor = supervisor.Meeting(researcher, appointment)

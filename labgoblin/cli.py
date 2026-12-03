@@ -86,7 +86,15 @@ def parser():
     run.add_argument("project", nargs="?", default=".")
     run.add_argument("--resume", action="store_true", help="Explicitly continue from files, preserving all prior spending")
     run.add_argument("--reviewed", metavar="RUN_ID",
-                     help="Confirm the exact pending supervisor review with --resume; starts a fresh conversation with the full configured timeout")
+                     help="Confirm the exact pending supervisor review with --resume; receives the full configured timeout")
+    session_mode = run.add_mutually_exclusive_group()
+    session_mode.add_argument(
+        "--session", choices=("fresh", "preserve"), default="fresh",
+        help="Session mode on reviewed continuation: fresh starts a clean conversation from retained files (default); "
+             "preserve resumes the reviewed execution's Copilot researcher session")
+    session_mode.add_argument(
+        "--preserve-session", dest="session", action="store_const", const="preserve",
+        help="Shorthand for --session preserve on a reviewed continuation")
     run.add_argument("--handoff", action="store_true",
                      help="Authorize one automatic terminal report from the separately approved inspection pool")
     skill_selection = run.add_mutually_exclusive_group()
@@ -213,7 +221,7 @@ def main(arguments=None):
             result = runtime.initialize_operator(args.project, args.operator_dir, executable=args.operator_cli)
         elif args.command == "run":
             result = runtime.run(args.project, resume=args.resume, handoff=args.handoff, reviewed=args.reviewed,
-                                 skills_batch=args.skills_batch, defer_skills=args.defer_skills)
+                                 session=args.session, skills_batch=args.skills_batch, defer_skills=args.defer_skills)
         elif args.command == "skills":
             from labgoblin.skills import Store
             store = Store(args.project)

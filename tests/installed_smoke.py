@@ -120,7 +120,25 @@ assert payload.tree_state(meeting_directory / "process", paused["id"]) == "dead"
 assert (meeting_directory / "supervisor-review" / "response.txt").read_text() == (
     "Background result retained; ready for review.")
 spent_before = runtime.status(meeting_project)["budget"]["used_nano"]
-candidate = replace(Config.load(meeting_project), supervisor_review=None)
+atomic_json(meeting_project / "fixture-provider.json", {
+    "model_free": True, "root": str(meeting_project), "mode": "supervisor_review",
+    "supervisor_mode": "foreground", "read_skill": True})
+next_appointment = supervisor.Schedule.next_after
+try:
+    supervisor.Schedule.next_after = lambda self, now: time.time() - .1
+    preserved_run = runtime.run(meeting_project, resume=True, reviewed=paused["id"],
+                                session="preserve", skills_batch=skill_batch)
+finally:
+    supervisor.Schedule.next_after = next_appointment
+assert preserved_run["status"] == "checkpointed" and preserved_run["usage"]["complete"], preserved_run
+assert (paused["metadata"]["provider"]["sessions"][0]["session_id"]
+        == preserved_run["metadata"]["provider"]["sessions"][0]["session_id"])
+assert preserved_run["metadata"]["provider"]["sessions"][0]["usage"]["sessionBaselineNanoAiu"] == (
+    paused["metadata"]["provider"]["sessions"][0]["usage"]["totalNanoAiu"])
+spent_after_preserved = runtime.status(meeting_project)["budget"]["used_nano"]
+assert spent_after_preserved > spent_before
+second_batch = skills.Store(meeting_project).listing()["attempts"][-1]["id"]
+candidate = replace(Config.load(meeting_project), supervisor_review=None, extract_skills=False)
 (meeting_project / "labgoblin.toml").write_text(candidate.toml(), encoding="utf-8")
 try:
     runtime.run(meeting_project, resume=True)
@@ -130,19 +148,19 @@ else:
     raise AssertionError("Removing the schedule bypassed its persistent review hold")
 atomic_json(meeting_project / "fixture-provider.json", {
     "model_free": True, "root": str(meeting_project), "read_skill": True})
-continued = runtime.run(meeting_project, resume=True, reviewed=paused["id"], skills_batch=skill_batch)
+continued = runtime.run(meeting_project, resume=True, reviewed=preserved_run["id"], defer_skills=True)
 assert continued["status"] == "completed", continued
 assert list(skill_store.listing()["active"]) == ["verify-total"]
 skill_calls = [json.loads(line) for path in meeting_project.glob("fixture-tools-*.jsonl")
                for line in path.read_text().splitlines()]
-assert sum(call["name"] == "labgoblin_skill" for call in skill_calls) == 3
+assert sum(call["name"] == "labgoblin_skill" for call in skill_calls) == 6
 assert (meeting_project / ".labgoblin" / "runs" / continued["id"] /
         "skills" / "verify-total" / "check.py").is_file()
 meeting_status = runtime.status(meeting_project)
-assert meeting_status["budget"]["used_nano"] > spent_before
+assert meeting_status["budget"]["used_nano"] > spent_after_preserved
 assert meeting_status["supervisor_review"] is None
 assert meeting_status["runs"][-1]["config"]["timeout_seconds"] == 180
-assert (paused["metadata"]["provider"]["sessions"][0]["session_id"]
+assert (preserved_run["metadata"]["provider"]["sessions"][0]["session_id"]
         != continued["metadata"]["provider"]["sessions"][0]["session_id"])
 assert not ledger.rows()
 evaluation_kit = root / "evaluation-kit"

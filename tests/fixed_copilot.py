@@ -18,6 +18,8 @@ if CONFIG.get("model_free") is not True or CONFIG.get("root") != str(ROOT):
 
 LOCK = threading.Lock()
 SESSION = None
+PRIOR_NANO = 0
+RESUMED = False
 REQUESTS = 0
 ABORT = threading.Event()
 TOOL_DONE = threading.Event()
@@ -86,11 +88,20 @@ def invoke_pre_tool():
 
 def exercise():
     if CONFIG.get("mode") == "terminal_usage_recovery":
-        event("session.start", {"sessionId": SESSION, "startTime": "2026-11-11T19:15:13.777Z",
-                                "version": 1, "producer": "model-free-fixture", "copilotVersion": "fixture"})
+        if RESUMED:
+            event("session.resume", {"eventCount": 1, "resumeTime": "2026-11-12T19:15:13.777+00:00",
+                                     "alreadyInUse": False, "continuePendingWork": False,
+                                     "selectedModel": MODEL, "reasoningEffort": EFFORT})
+        else:
+            event("session.start", {"sessionId": SESSION, "startTime": "2026-11-11T19:15:13.777Z",
+                                    "version": 1, "producer": "model-free-fixture", "copilotVersion": "fixture"})
         event("assistant.turn_start", {"turnId": "fixture"})
         event("session.error", {"errorType": "network", "message": "Connection timed out after five retries"})
         return
+    if RESUMED and REQUESTS == 1:
+        event("session.resume", {"eventCount": 1, "resumeTime": datetime.now(timezone.utc).isoformat(),
+                                 "alreadyInUse": False, "continuePendingWork": False,
+                                 "selectedModel": MODEL, "reasoningEffort": EFFORT})
     global MEETING_CHILD
     event("assistant.turn_start", {"turnId": str(uuid.uuid4())})
     if ROLE == "skill-extraction":
@@ -132,7 +143,9 @@ def exercise():
         invoke_tool("labgoblin_skill", {"name": "verify-total", "path": "check.py"})
     if ROLE == "researcher" and CONFIG.get("mode") == "supervisor_review":
         mode = CONFIG["supervisor_mode"]
-        run = next((ROOT / ".labgoblin" / "runs").iterdir())
+        run = next(path for path in sorted((ROOT / ".labgoblin" / "runs").iterdir(),
+                                           key=lambda item: item.stat().st_mtime_ns, reverse=True)
+                   if not (path / "receipt.json").exists())
         gate = (run / "supervisor-review" / "request.json" if mode == "foreground"
                 else run / "supervisor-review" / "drain.json" if mode == "native_child"
                 else ROOT / "fixture-drain-started")
@@ -492,8 +505,28 @@ while True:
              "capabilities": {"supports": {"vision": True, "reasoningEffort": True}},
              "supportedReasoningEfforts": ["none", "minimal", "low", "medium", "high", "xhigh", "max"]}
             for name in CONFIG.get("models", ["model-free"])]}
-    elif method == "session.create":
+    elif method in ("session.create", "session.resume"):
         SESSION = params["sessionId"]
+        RESUMED = method == "session.resume"
+        session_record = ROOT / f"fixture-session-{SESSION}.json"
+        usage_record_path = ROOT / f"fixture-session-usage-{SESSION}.json"
+        if RESUMED:
+            if not session_record.exists():
+                emit({"jsonrpc": "2.0", "id": request["id"],
+                      "error": {"code": -32603, "message": f"Failed to load session events: Session not found: {SESSION}"}})
+                continue
+            PRIOR_NANO = (json.loads(usage_record_path.read_text(encoding="utf-8"))["totalNanoAiu"]
+                          if usage_record_path.exists() else 0) + CONFIG.get("tamper_session_nano", 0)
+            limits = (params.get("execution") or {}).get("limits") or {}
+            if limits.get("maxAiCredits") is not None and limits["maxAiCredits"] * 1_000_000_000 <= PRIOR_NANO:
+                emit({"jsonrpc": "2.0", "id": request["id"],
+                      "error": {"code": -32603, "message": (
+                          f"session resume failed: GenericFailure, This session has already used "
+                          f"{PRIOR_NANO / 1_000_000_000:.2f} AI credits. The session limit must be above "
+                          f"{PRIOR_NANO / 1_000_000_000:.2f}.")}})
+                continue
+        else:
+            PRIOR_NANO = 0
         MODEL, EFFORT = params["model"], params["inference"]["reasoningEffort"]
         TOOLS = params["tools"].get("definitions", [])
         names = {tool["name"] for tool in TOOLS}
@@ -509,7 +542,7 @@ while True:
             if ROLE == "coach":
                 COACH_INDEX += 1
                 counter.write_text(str(COACH_INDEX), encoding="utf-8")
-        (ROOT / f"fixture-session-{SESSION}.json").write_text(json.dumps(params), encoding="utf-8")
+        session_record.write_text(json.dumps(params), encoding="utf-8")
         result = {"sessionId": SESSION, "workspacePath": str(ROOT)}
     elif method == "session.remote.enable" and params["mode"] == "off":
         result = {"started": False, "remoteSteerable": False}
@@ -547,12 +580,19 @@ while True:
         threading.Thread(target=finish_wait, args=(request["id"],), daemon=True).start()
         continue
     elif method in ("session.options.update", "session.detach", "session.abort", "runtime.shutdown"):
+        if method == "session.options.update":
+            limits = (params.get("execution") or {}).get("limits") or {}
+            current_nano = PRIOR_NANO + REQUESTS * CONFIG.get("role_costs", {}).get(ROLE, CONFIG.get("cost", 10_000_000_000))
+            if limits.get("maxAiCredits") is not None and limits["maxAiCredits"] * 1_000_000_000 <= current_nano:
+                emit({"jsonrpc": "2.0", "id": request["id"],
+                      "error": {"code": -32603, "message": "Cumulative session limit must exceed current session usage"}})
+                continue
         if method in ("session.detach", "runtime.shutdown"):
             time.sleep(CONFIG.get("shutdown_delays", {}).get(ROLE, {}).get(method, 0))
         if method == "session.detach" and CONFIG.get("mode") == "terminal_usage_recovery":
             event("session.shutdown", {
                 "shutdownType": "routine", "sessionStartTime": 1794424513777,
-                "currentModel": MODEL, "totalNanoAiu": 12_000_000_000,
+                "currentModel": MODEL, "totalNanoAiu": PRIOR_NANO + 12_000_000_000,
                 "totalApiDurationMs": 0, "modelMetrics": {},
                 "codeChanges": {"filesModified": [], "linesAdded": 0, "linesRemoved": 0},
             })
@@ -564,12 +604,16 @@ while True:
             emit({"jsonrpc": "2.0", "id": request["id"],
                   "error": {"code": -32000, "message": "Deliberate final usage failure"}})
             continue
+        total_nano = PRIOR_NANO + REQUESTS * CONFIG.get("role_costs", {}).get(ROLE, CONFIG.get("cost", 10_000_000_000))
+        if SESSION is not None:
+            (ROOT / f"fixture-session-usage-{SESSION}.json").write_text(
+                json.dumps({"totalNanoAiu": total_nano}), encoding="utf-8")
         result = {
             "codeChanges": {"filesModified": [], "filesModifiedCount": 0, "linesAdded": 0, "linesRemoved": 0},
             "lastCallInputTokens": 0, "lastCallOutputTokens": 0, "modelMetrics": {},
             "sessionStartTime": "2026-10-14T00:00:00Z", "totalApiDurationMs": 0,
             "totalPremiumRequestCost": 0, "totalUserRequests": REQUESTS,
-            "totalNanoAiu": REQUESTS * CONFIG.get("role_costs", {}).get(ROLE, CONFIG.get("cost", 10_000_000_000)),
+            "totalNanoAiu": total_nano,
         }
     elif method == "session.send":
         REQUESTS += 1

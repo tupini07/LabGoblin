@@ -42,11 +42,15 @@ Unknown ownership is not permission to kill, release, retry or resume.
 
 At a scheduled review, inspect the settled checkpoint, evidence and accounting.
 Stay paused until explicitly authorized to continue; bind --resume --reviewed
-to the exact pending run ID from status. A continuation starts a fresh researcher
-conversation from retained files, preserves cumulative spending and gets the
-full configured timeout. A review appointment requests cooperative wrap-up;
-settlement may finish later. stop is cancellation, not a cooperative meeting.
-reconcile mutates recovery and is not a routine status probe.
+to the exact pending run ID from status. By default (--session fresh), a
+continuation starts a fresh researcher conversation from retained files; add
+--preserve-session (or --session preserve) when authorized to resume the
+reviewed execution's Copilot researcher conversation directly (requires an
+awaiting_review checkpoint and unchanged researcher model). Both modes preserve
+cumulative spending and receive the full configured timeout. A review
+appointment requests cooperative wrap-up; settlement may finish later. stop is
+cancellation, not a cooperative meeting. reconcile mutates recovery and is not
+a routine status probe.
 
 For skill proposals, do the technical review yourself before asking the human
 to screen your recommendation; do not hand them raw skill files as homework.
@@ -175,6 +179,7 @@ These are examples, not standing approval. Inspect command help before use:
 {command} run {project_argument}
 {command} run {project_argument} --resume
 {command} run {project_argument} --resume --reviewed EXACT_PENDING_RUN_ID
+{command} run {project_argument} --resume --reviewed EXACT_PENDING_RUN_ID --preserve-session
 {command} stop {project_argument}
 {command} reconcile {project_argument}
 {command} ideas publish --help

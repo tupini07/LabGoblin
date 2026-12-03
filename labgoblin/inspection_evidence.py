@@ -369,8 +369,10 @@ class Evidence:
         session = directory / "sessions" / role
         if session.resolve(strict=True) != session:
             raise ValueError("Session directory cannot be an alias")
+        from labgoblin import supervisor
         identity = record(session / "identity.json")
-        expected = str(uuid.UUID(envelope.id) if role == "researcher" else uuid.uuid5(uuid.UUID(envelope.id), role))
+        expected = (supervisor.researcher_session_id(envelope)
+                    if role == "researcher" else str(uuid.uuid5(uuid.UUID(envelope.id), role)))
         if (identity.get("run_id") != envelope.id or identity.get("envelope_digest") != envelope.digest
                 or identity.get("session_id") != expected or identity.get("role") != role):
             raise ValueError("Session is not bound to this owned research execution")

@@ -347,11 +347,15 @@ def usage_record(envelope, *, complete):
     roles, amount, research_prompts = set(), 0, 0
     goal_hooks, researcher_prompt_count = {}, 0
     adjudications = []
+    from labgoblin import supervisor
     progress_reviews = "max_stalled_reviews" in envelope.config
-    fresh_closure = closing.enabled(read_json(Path(envelope.root) / "prompt.json"))
+    prompt_data = read_json(Path(envelope.root) / "prompt.json")
+    fresh_closure = closing.enabled(prompt_data)
     from labgoblin.checkins import enabled as checkins_enabled
-    timed_reviews = (checkins_enabled(read_json(Path(envelope.root) / "prompt.json"))
+    timed_reviews = (checkins_enabled(prompt_data)
                      and envelope.config["coach"] and envelope.config.get("goal_review_interval_seconds", 0) > 0)
+    preserved = supervisor.preserved_binding(envelope)
+    researcher_session = supervisor.researcher_session_id(envelope, prompt_data)
     for session in sessions:
         table(session, "provider session")
         role = session.get("role")
@@ -366,20 +370,26 @@ def usage_record(envelope, *, complete):
                        and re.fullmatch(r"goal-review-(0|[1-9][0-9]{0,5})", role))
         if (role not in allowed and not consultant and not coach and not judge and not goal_review) or role in roles:
             raise ValueError("Usage contains an unauthorized or duplicated provider role")
-        expected = str(uuid.UUID(envelope.id) if role == "researcher" else uuid.uuid5(uuid.UUID(envelope.id), role))
+        expected = researcher_session if role == "researcher" else str(uuid.uuid5(uuid.UUID(envelope.id), role))
         if session.get("session_id") != expected:
             raise ValueError("Provider usage belongs to a different owned session")
+        if role == "researcher" and preserved is not None and session.get("usage") is not None:
+            raw_usage = table(session["usage"], "preserved researcher usage")
+            delta_nano = credits.usage_nano(raw_usage)
+            if (raw_usage.get("sessionBaselineNanoAiu") != preserved["baseline_nano"]
+                    or raw_usage.get("sessionCumulativeNanoAiu") != preserved["baseline_nano"] + delta_nano):
+                raise ValueError("Preserved researcher usage does not reconcile baseline and cumulative credits")
         if goal_review:
             request = read_json(Path(envelope.root) / "sessions" / role / "request.json")
             hook_id = request.get("hook_id")
             if (session.get("purpose") != "coach" or request.get("purpose") != "goal_review"
                     or request.get("caller") != "researcher" or request.get("tool_call_id") is not None
-                    or request.get("caller_session_id") != str(uuid.UUID(envelope.id))
+                    or request.get("caller_session_id") != researcher_session
                     or not isinstance(hook_id, str) or not re.fullmatch(r"[0-9a-f]{32}", hook_id)):
                 raise ValueError("Goal review lacks its exact researcher hook")
             hook = read_json(Path(envelope.root) / "checkins" / hook_id / "request.json")
             if (hook.get("run_id") != envelope.id or hook.get("envelope_digest") != envelope.digest
-                    or hook.get("session_id") != str(uuid.UUID(envelope.id)) or hook.get("hook_id") != hook_id):
+                    or hook.get("session_id") != researcher_session or hook.get("hook_id") != hook_id):
                 raise ValueError("Goal review hook belongs to another execution")
             if (hook_id in goal_hooks or hook.get("trigger") != "elapsed_interval"
                     or hook.get("interval_seconds") != envelope.config["goal_review_interval_seconds"]):
@@ -570,8 +580,9 @@ def append_usage(state, rows, limit, run_id, amount, reason, *, confirmation, es
     return value
 
 
-def run(project, *, resume=False, handoff=False, reviewed=None, skills_batch=None, defer_skills=False):
-    result = _run(project, resume=resume, handoff=handoff, reviewed=reviewed,
+def run(project, *, resume=False, handoff=False, reviewed=None, session="fresh",
+        skills_batch=None, defer_skills=False):
+    result = _run(project, resume=resume, handoff=handoff, reviewed=reviewed, session=session,
                   skills_batch=skills_batch, defer_skills=defer_skills)
     from labgoblin.skill_extraction import automatic
     try:
@@ -582,10 +593,14 @@ def run(project, *, resume=False, handoff=False, reviewed=None, skills_batch=Non
     return result
 
 
-def _run(project, *, resume=False, handoff=False, reviewed=None, skills_batch=None,
-         defer_skills=False, extraction=None):
+def _run(project, *, resume=False, handoff=False, reviewed=None, session="fresh",
+         skills_batch=None, defer_skills=False, extraction=None):
     from labgoblin import supervisor
     from labgoblin.skills import Store
+    if session not in ("fresh", "preserve"):
+        raise ValueError("Session continuation mode must be 'fresh' or 'preserve'")
+    if extraction is not None and session != "fresh":
+        raise ValueError("Skill extraction always runs in a fresh session")
     root, state, record = project_record(project)
     with run_lock(root / ".labgoblin.lock"):
         ledger = bound_ledger(state)
@@ -595,8 +610,8 @@ def _run(project, *, resume=False, handoff=False, reviewed=None, skills_batch=No
         if active:
             if extraction or any(row["purpose"] != "research-run" for row in active):
                 raise UncertainExecution("A campaign-funded execution is unsettled; reconcile before admission")
-            if handoff or reviewed is not None or skills_batch or defer_skills:
-                raise ValueError("Select --handoff/--reviewed when admitting a new execution, not while attaching to existing work")
+            if handoff or reviewed is not None or session != "fresh" or skills_batch or defer_skills:
+                raise ValueError("Select --handoff/--reviewed/--session when admitting a new execution, not while attaching to existing work")
             if len(active) != 1:
                 raise UncertainExecution("Multiple unsettled executions require operator investigation")
             result = wait_for(ledger, LaunchEnvelope.parse(json.loads(active[0]["envelope"])))
@@ -608,6 +623,8 @@ def _run(project, *, resume=False, handoff=False, reviewed=None, skills_batch=No
             raise ValueError("This project has prior executions; use run --resume explicitly, retaining cumulative spending")
         review_confirmation = supervisor.continuation(rows, reviewed, resume=resume) if extraction is None else None
         config = Config.load(root)
+        preserved = (supervisor.prepare_preserved_session(rows, review_confirmation, config)
+                     if session == "preserve" else None)
         store = Store(root)
         if extraction is not None:
             from labgoblin.skill_extraction import extraction_config, validate_request
@@ -641,13 +658,22 @@ def _run(project, *, resume=False, handoff=False, reviewed=None, skills_batch=No
             if environment is not None else
             "\nFor scientific work, use the separate research environment explicitly authorized in the goal, "
             "if any; otherwise use this existing interpreter.")
+        goal_prompt = (
+            "Human supervisor review is complete; continue your investigation in this preserved session.\n\n"
+            "Current research_goal.md (authoritative if updated during review):\n" + goal +
+            "\n\nHarness interpreter (do not modify its environment): " + sys.executable +
+            environment_hint +
+            "\nPick up directly from your prior session context, retained research-notes.md, and workspace artifacts "
+            "without repeating already-completed work."
+            if preserved is not None else
+            goal + "\n\nHarness interpreter (do not modify its environment): " + sys.executable +
+            environment_hint +
+            "\nContinue from retained research-notes.md and artifacts if present. "
+            "Do not rerun completed work merely because this is a new controller execution.")
         prompt = {"goal": goal, "instructions": instructions, "operator_ideas_version": IDEAS_VERSION,
                   "research_checkins_version": 1,
                   "provider_command": capabilities["command"],
-                  "goal_prompt": goal + "\n\nHarness interpreter (do not modify its environment): " + sys.executable +
-                  environment_hint +
-                  "\nContinue from retained research-notes.md and artifacts if present. "
-                  "Do not rerun completed work merely because this is a new controller execution."}
+                  "goal_prompt": goal_prompt}
         if extraction is not None:
             from labgoblin.skill_extraction import extraction_prompt
             prompt = extraction_prompt(store, extraction, goal, capabilities["command"])
@@ -666,6 +692,8 @@ def _run(project, *, resume=False, handoff=False, reviewed=None, skills_batch=No
                 "version": supervisor.VERSION, "due_at": config.supervisor_review.next_after(time.time())}
         if review_confirmation is not None:
             prompt["supervisor_reviewed"] = review_confirmation
+        if preserved is not None:
+            prompt["preserved_session"] = preserved
         if environment is not None:
             prompt["research_environment"] = environment
         if config.closure_critic:

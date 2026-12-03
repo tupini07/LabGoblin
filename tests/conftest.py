@@ -36,7 +36,7 @@ def project(tmp_path, ledger):
 
 
 def arm(project, ledger, *, coach=False, consultant=False, allowance=300_000_000_000, launcher=None, ideas=False,
-        checkins=False, appointment=None, reviewed=None):
+        checkins=False, appointment=None, reviewed=None, preserved_session=None, provider_command=None):
     root, config, record = project
     config = Config.parse({**config.to_dict(), "coach": coach, "consultant": consultant})
     state, run_id = root / ".labgoblin", identifier()
@@ -44,7 +44,7 @@ def arm(project, ledger, *, coach=False, consultant=False, allowance=300_000_000
     directory.mkdir()
     frozen = freeze_runtime(state)
     prompt = {"goal": "Answer the original question", "instructions": "Research carefully",
-              "goal_prompt": "Answer the original question", "provider_command": ["copilot"]}
+              "goal_prompt": "Answer the original question", "provider_command": provider_command or ["copilot"]}
     if ideas:
         prompt["operator_ideas_version"] = 1
     if checkins:
@@ -53,6 +53,8 @@ def arm(project, ledger, *, coach=False, consultant=False, allowance=300_000_000
         prompt["supervisor_review"] = {"version": 1, "due_at": appointment}
     if reviewed is not None:
         prompt["supervisor_reviewed"] = reviewed
+    if preserved_session is not None:
+        prompt["preserved_session"] = preserved_session
     if config.closure_critic:
         prompt["closure_response_version"] = 1
     environment = None

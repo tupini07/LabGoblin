@@ -65,7 +65,9 @@ def test_retention_failure_does_not_hide_idle_or_credit_exhaustion(project, ledg
 class FakeSession:
     def __init__(self, options, script):
         self.options, self.script = options, script
-        self.used, self.prompts, self.aborted, self.updates = 0, [], False, []
+        self.session_id = options.get("session_id")
+        self.used = script.get("initial_used_nano", 0)
+        self.prompts, self.aborted, self.updates = [], False, []
         self.tool_results = []
         self.hook_results = []
         self.tool_worker = None
@@ -240,6 +242,13 @@ class FakeClient:
 
     async def create_session(self, **options):
         self.session = FakeSession(options, self.script)
+        return self.session
+
+    async def resume_session(self, session_id, **options):
+        assert options.get("continue_pending_work") is False
+        assert "cloud" not in options
+        self.session = FakeSession({"session_id": session_id, **options}, self.script)
+        self.session.session_id = self.script.get("resumed_session_id", session_id)
         return self.session
 
     async def list_models(self):

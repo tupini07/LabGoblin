@@ -7,16 +7,18 @@ import json
 from pathlib import Path
 import re
 import time
+import uuid
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import psutil
 
-from labgoblin import payload
+from labgoblin import credits, payload
 from labgoblin.protocol import LaunchEnvelope, integer, number, table, text
 from labgoblin.storage import atomic_json, digest, hash_file, publish_bytes, publish_json, read_json
 
 
 VERSION = 1
+PRESERVED_SESSION_VERSION = 1
 TASK_WAIT_SECONDS = 600
 NOTICE = (
     "The scheduled human supervisor meeting is due. Stop starting new investigations. "
@@ -24,7 +26,7 @@ NOTICE = (
     "Keep useful results, partial-work limitations and resume pointers in your ordinary research files; "
     "then return a brief checkpoint answer. Do not kill unfinished work merely to meet this appointment. "
     "The harness will wait for tracked tasks and owned experimental processes to settle, then stop. "
-    "Only an explicit human continuation can start a fresh conversation; no automatic restart or review call."
+    "Only an explicit human continuation can resume or start a fresh conversation; no automatic restart or review call."
 )
 
 
@@ -182,6 +184,92 @@ def continuation(rows, reviewed, *, resume):
     return None
 
 
+def _canonical_uuid(value, label):
+    value = text(value, label)
+    try:
+        parsed = uuid.UUID(value)
+    except ValueError as error:
+        raise ValueError(f"{label} must be a canonical UUID") from error
+    if str(parsed) != value:
+        raise ValueError(f"{label} must be a canonical UUID")
+    return value
+
+
+def preserved_binding(envelope, prompt=None):
+    if prompt is None:
+        path = Path(envelope.root) / "prompt.json"
+        if hash_file(path) != envelope.prompt_sha256:
+            raise ValueError("Supervisor review prompt identity changed")
+        prompt = read_json(path)
+    value = prompt.get("preserved_session")
+    if value is None:
+        return None
+    table(value, "preserved session", {
+        "version", "source_run_id", "receipt_sha256", "session_id", "baseline_nano"})
+    if type(value.get("version")) is not int or value["version"] != PRESERVED_SESSION_VERSION:
+        raise ValueError("Unsupported preserved-session capability")
+    source_run = text(value.get("source_run_id"), "preserved session source_run_id")
+    receipt_hash = text(value.get("receipt_sha256"), "preserved session receipt_sha256")
+    if prompt.get("supervisor_reviewed") != {"run_id": source_run, "receipt_sha256": receipt_hash}:
+        raise ValueError("Preserved session must bind the exact supervisor_reviewed receipt")
+    _canonical_uuid(value.get("session_id"), "preserved session_id")
+    integer(value.get("baseline_nano"), "preserved session baseline_nano", zero=True)
+    return value
+
+
+def researcher_session_id(envelope, prompt=None):
+    preserved = preserved_binding(envelope, prompt)
+    return preserved["session_id"] if preserved is not None else str(uuid.UUID(envelope.id))
+
+
+def prepare_preserved_session(rows, review_confirmation, config):
+    if review_confirmation is None:
+        raise ValueError("--session preserve requires --resume --reviewed RUN_ID for a settled supervisor review")
+    current = observation(rows)
+    if (not current or current.get("state") != "awaiting_review"
+            or current.get("run_id") != review_confirmation["run_id"]
+            or current.get("receipt_sha256") != review_confirmation["receipt_sha256"]):
+        raise ValueError("Preserving a researcher session requires a cleanly settled awaiting_review checkpoint; "
+                         "use --session fresh after an interrupted hold")
+    row = next((item for item in rows if json.loads(item["envelope"])["id"] == review_confirmation["run_id"]), None)
+    if row is None or not row["receipt"]:
+        raise ValueError("Reviewed execution lacks a settled receipt")
+    receipt = json.loads(row["receipt"])
+    if digest(receipt) != review_confirmation["receipt_sha256"]:
+        raise ValueError("Reviewed receipt changed before session preservation")
+    sessions = (receipt.get("usage") or {}).get("sessions") or []
+    researcher = next((item for item in sessions if isinstance(item, dict) and item.get("role") == "researcher"), None)
+    if (researcher is None or researcher.get("complete") is not True
+            or not isinstance(researcher.get("usage"), dict)):
+        raise ValueError("Reviewed execution lacks complete researcher usage for session preservation")
+    session_id = _canonical_uuid(researcher.get("session_id"), "reviewed researcher session_id")
+    target_model = config.model_for("researcher")
+    prior_model = researcher.get("model") or researcher.get("requested_model")
+    prior_requested = researcher.get("requested_model")
+    if target_model != "auto" and prior_model and target_model not in (prior_model, prior_requested):
+        raise ValueError(
+            f"Cannot preserve researcher session across a model change ({prior_model!r} -> {target_model!r}); "
+            "use --session fresh")
+    if target_model == "auto" and prior_requested and prior_requested != "auto":
+        raise ValueError(
+            f"Cannot preserve researcher session when changing model {prior_requested!r} -> 'auto'; "
+            "use --session fresh")
+    raw_usage = researcher["usage"]
+    if "sessionCumulativeNanoAiu" in raw_usage:
+        baseline_nano = credits.usage_nano({"totalNanoAiu": raw_usage["sessionCumulativeNanoAiu"]})
+        if baseline_nano < credits.usage_nano(raw_usage):
+            raise ValueError("Prior preserved session cumulative usage is below its execution delta")
+    else:
+        baseline_nano = credits.usage_nano(raw_usage)
+    return {
+        "version": PRESERVED_SESSION_VERSION,
+        "source_run_id": review_confirmation["run_id"],
+        "receipt_sha256": review_confirmation["receipt_sha256"],
+        "session_id": session_id,
+        "baseline_nano": baseline_nano,
+    }
+
+
 class Meeting:
     def __init__(self, caller, appointment):
         self.caller = caller
@@ -233,8 +321,12 @@ class Meeting:
     async def start(self):
         self.controls = payload.tree_members(Path(self.caller.envelope.root) / "process",
                                              self.caller.envelope.id)
-        if await self.tasks():
-            raise ValueError("A fresh supervisor-enabled session must have no background tasks")
+        existing = await self.tasks()
+        if self.caller.resumed_from is None:
+            if existing:
+                raise ValueError("A fresh supervisor-enabled session must have no background tasks")
+        elif any(item["status"] not in ("completed", "failed", "cancelled") for item in existing):
+            raise ValueError("A preserved supervisor-enabled session cannot resume with active background tasks")
         self.record("controls.json", processes=self.controls)
 
     async def tasks(self):

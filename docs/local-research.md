@@ -387,17 +387,24 @@ not steer research; publish any chosen suggestion explicitly through the ideas i
 After review, use the exact execution ID shown by status:
 
 ```powershell
+# Default (--session fresh): start a fresh conversation from retained files
 labgoblin run --resume --reviewed RUN_ID
+
+# Optional: resume the reviewed run's Copilot researcher session directly
+labgoblin run --resume --reviewed RUN_ID --preserve-session
 ```
 
 The acknowledgment binds that execution's settled receipt. Plain `--resume`,
 a stale ID, inspector discussion or removing the schedule cannot bypass an
 existing hold. Admission consumes the acknowledgment even if the new execution
-later proves not started; an unarmed preparation does not. Existing explicit
-restart semantics remain: a fresh conversation uses retained files, cumulative
-credits do not reset, and the full configured execution timeout applies. The
-schedule neither starts research nor grants permission for additional spending,
-automatic continuation or a paid review.
+later proves not started; an unarmed preparation does not. By default (`--session fresh`),
+continuation starts a fresh conversation from retained files (best for pivots,
+updated goals/skills, or model changes). Passing `--preserve-session` (`--session preserve`)
+resumes the settled `awaiting_review` researcher conversation directly when the
+researcher model is unchanged, charging only incremental credits (`totalNanoAiu`
+above the reviewed session baseline). Both modes preserve cumulative credits and
+apply the full configured execution timeout. The schedule neither starts research
+nor grants permission for additional spending, automatic continuation or a paid review.
 
 ### Operating through a normal Copilot CLI session
 

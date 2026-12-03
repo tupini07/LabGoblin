@@ -249,7 +249,9 @@ scientific judgment. Paid behavioral comparisons require separate authorization.
 Across separate explicit `run --resume` executions, continuity comes from retained
 files and notes; there is no promise to resume an interrupted provider session.
 The prior execution's snapshots, receipts, reviews and event logs remain intact.
-Opt-in calendar supervisor meetings use this same fresh-conversation continuation
-after `run --resume --reviewed RUN_ID`: retained files, cumulative credits and the
-full configured execution timeout. They do not automatically restart research or
-invoke the separately funded read-only inspector.
+Opt-in calendar supervisor meetings default to this same fresh-conversation
+continuation after `run --resume --reviewed RUN_ID`, or can optionally resume
+the settled researcher conversation directly with `--preserve-session` (`--session preserve`)
+while billing only incremental session usage: both preserve retained files,
+cumulative credits and the full configured execution timeout. They do not
+automatically restart research or invoke the separately funded read-only inspector.

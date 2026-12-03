@@ -370,8 +370,14 @@ merely because it is read later. No new ledger schema or mutable acknowledgment
 file is needed. `run --resume --reviewed RUN_ID` binds the pending terminal receipt
 in the next admitted prompt. Unarmed preparation cannot consume it; an admitted
 proven nonstart can. Removing candidate scheduling does not erase the old hold.
-Continuation preserves cumulative accounting and retained files, starts a fresh
-conversation and uses the full configured timeout. The inspector remains
+Continuation preserves cumulative accounting and retained files and uses the full
+configured timeout. By default (`--session fresh`) it starts a fresh researcher
+conversation; `--preserve-session` (`--session preserve`) freezes `preserved_session`
+in `prompt.json` (requiring a settled `awaiting_review` checkpoint and unchanged
+researcher model), calls `resume_session(..., continue_pending_work=False)` with
+cumulative SDK limits (`baseline_nano + allowance`), verifies unchanged baseline
+usage before prompting, and records execution-delta `totalNanoAiu` alongside
+`sessionBaselineNanoAiu` and `sessionCumulativeNanoAiu`. The inspector remains
 read-only, separately funded and without restart authority.
 
 An explicitly enabled `consultant` flag supplies one host-owned consultation

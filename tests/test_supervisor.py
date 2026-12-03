@@ -390,8 +390,23 @@ def test_cli_routes_exact_reviewed_continuation_and_only_planned_hold_exits_zero
     monkeypatch.setattr(runtime, "run", run)
     assert cli.main(["run", "fixture-project", "--resume", "--reviewed", "exact-run"]) == code
     assert received == {"project": "fixture-project", "resume": True, "handoff": False, "reviewed": "exact-run",
-                        "skills_batch": None, "defer_skills": False}
+                        "session": "fresh", "skills_batch": None, "defer_skills": False}
     assert json.loads(capsys.readouterr().out)["status"] == "checkpointed"
+
+
+@pytest.mark.parametrize("flags", [["--preserve-session"], ["--session", "preserve"]])
+def test_cli_routes_preserve_session_and_rejects_conflicting_flags(monkeypatch, capsys, flags):
+    received = {}
+    def run(project, **options):
+        received.update(project=project, **options)
+        return {"status": "completed", "metadata": {}}
+    monkeypatch.setattr(runtime, "run", run)
+    assert cli.main(["run", "fixture-project", "--resume", "--reviewed", "exact-run", *flags]) == 0
+    assert received["session"] == "preserve"
+    capsys.readouterr()
+    with pytest.raises(SystemExit):
+        cli.main(["run", "fixture-project", "--resume", "--reviewed", "exact-run",
+                  "--preserve-session", "--session", "fresh"])
 
 
 @pytest.mark.parametrize("executed", [True, False])
@@ -453,3 +468,174 @@ def test_native_scheduled_checkpoint_waits_for_experiments_and_requires_exact_re
     assert status["runs"][-1]["config"]["timeout_seconds"] == 180
     assert status["budget"]["used_nano"] > old_budget["used_nano"]
     assert continued["metadata"]["provider"]["sessions"][0]["session_id"] != receipt["metadata"]["provider"]["sessions"][0]["session_id"]
+
+
+def test_preserve_session_guards_invalid_modes_interrupted_holds_and_model_changes(project, ledger, monkeypatch):
+    root, config, record = project
+    config = replace(config, model="model-free", timeout_seconds=180,
+                     supervisor_review=supervisor.Schedule("09:00", "UTC", "2026-01-01"))
+    (root / "labgoblin.toml").write_text(config.toml(), encoding="utf-8")
+    fixture_provider(root, monkeypatch, "supervisor_review")
+    options = read_json(root / "fixture-provider.json")
+    options.update(supervisor_mode="foreground", models=["model-free", "other-model"])
+    (root / "fixture-provider.json").write_text(json.dumps(options), encoding="utf-8")
+    with pytest.raises(ValueError, match="must be 'fresh' or 'preserve'"):
+        runtime.run(root, session="invalid")
+    with pytest.raises(ValueError, match="--session preserve requires --resume --reviewed"):
+        runtime.run(root, session="preserve")
+    monkeypatch.setattr(supervisor.Schedule, "next_after", lambda *_: time.time() - .1)
+    receipt = runtime.run(root)
+    assert receipt["status"] == "checkpointed"
+    old_id = receipt["id"]
+    before_runs = sorted(p.name for p in (root / ".labgoblin" / "runs").iterdir())
+    # Model change to another explicit model or 'auto' must reject preserve without consuming the hold.
+    for bad_model in ("other-model", "auto"):
+        (root / "labgoblin.toml").write_text(replace(config, model=bad_model).toml(), encoding="utf-8")
+        with pytest.raises(ValueError, match="Cannot preserve researcher session"):
+            runtime.run(root, resume=True, reviewed=old_id, session="preserve")
+        assert sorted(p.name for p in (root / ".labgoblin" / "runs").iterdir()) == before_runs
+        assert runtime.status(root)["supervisor_review"]["run_id"] == old_id
+    # Restore model; test active-attach rejection for --session preserve.
+    (root / "labgoblin.toml").write_text(config.toml(), encoding="utf-8")
+    active = meeting_envelope((root, config, record), ledger,
+                              allowance=runtime.status(root)["budget"]["remaining_nano"],
+                              reviewed={"run_id": old_id, "receipt_sha256": digest(receipt)})
+    try:
+        with pytest.raises(ValueError, match="not while attaching"):
+            runtime.run(root, resume=True, session="preserve")
+    finally:
+        finish(active, ledger, status="failed", executed=True)
+    # Now active ended as 'interrupted' (due_at <= ended, status='failed'): preserve must be refused while fresh works.
+    assert runtime.status(root)["supervisor_review"]["state"] == "interrupted"
+    with pytest.raises(ValueError, match="cleanly settled awaiting_review checkpoint"):
+        runtime.run(root, resume=True, reviewed=active.id, session="preserve")
+    assert runtime.status(root)["supervisor_review"]["run_id"] == active.id
+
+
+def test_preserved_session_checks_tasks_tampered_usage_and_terminal_recovery(project, ledger, monkeypatch):
+    import uuid
+    root, config, record = project
+    config = replace(config, model="model-free", supervisor_review=supervisor.Schedule("09:00", "UTC", "2026-01-01"))
+    source_id = "11111111222243338444555555555555"
+    preserved_sid = str(uuid.UUID(source_id))
+    reviewed = {"run_id": source_id, "receipt_sha256": "a" * 64}
+    preserved = {"version": 1, "source_run_id": source_id, "receipt_sha256": "a" * 64,
+                 "session_id": preserved_sid, "baseline_nano": 50 * 1_000_000_000}
+    # 1. Out-of-band session usage drift fails closed before prompting with proven zero delta spend.
+    env1 = arm((root, config, record), ledger, appointment=time.time() + 300,
+               reviewed=reviewed, preserved_session=preserved)
+    code1, _, out1 = exercise(env1, [{"initial_used_nano": 55 * 1_000_000_000}])
+    assert code1 == 1 and out1["status"] == "failed"
+    assert "changed outside LabGoblin" in out1["reason"]
+    usage1 = read_json(Path(env1.root) / "usage.json")
+    assert usage1["complete"] and usage1["totalNanoAiu"] == 0
+    assert usage1["sessions"][0]["usage"]["sessionBaselineNanoAiu"] == 50 * 1_000_000_000
+    assert usage1["sessions"][0]["usage"]["sessionCumulativeNanoAiu"] == 50 * 1_000_000_000
+    finish(env1, ledger, status="failed", executed=True)
+    # 2. Completed historical tasks are allowed on a preserved session; active tasks are rejected.
+    monkeypatch.setattr(payload, "tree_members", lambda *_: [])
+    env2 = arm((root, config, record), ledger, allowance=runtime.status(root)["budget"]["remaining_nano"],
+               appointment=time.time() + 300, reviewed=reviewed, preserved_session=preserved)
+    client_done = FakeClient({"initial_used_nano": 50 * 1_000_000_000})
+    client_done.models = [SimpleNamespace(
+        id="model-free", policy=SimpleNamespace(state=SimpleNamespace(value="enabled")),
+        capabilities=SimpleNamespace(supports=SimpleNamespace(reasoning_effort=True, vision=True)),
+        supported_reasoning_efforts=["medium"])]
+    client_done.script["models"] = client_done.models
+    s2 = provider.Session(env2, "researcher", preserved_sid, env2.allowance_nano, client_done,
+                          time.monotonic() + 90, resumed_from=preserved)
+    s2.supervisor = supervisor.Meeting(s2, {"version": 1, "due_at": time.time() + 300})
+    async def check_tasks():
+        await s2.start()
+        async def completed_tasks():
+            return Value({"tasks": [{"id": "old-1", "status": "completed"}]})
+        async def running_tasks():
+            return Value({"tasks": [{"id": "live-1", "status": "running"}]})
+        s2.session.rpc.tasks.list = completed_tasks
+        await s2.supervisor.start()
+        s2.session.rpc.tasks.list = running_tasks
+        with pytest.raises(ValueError, match="active background tasks"):
+            await s2.supervisor.start()
+        await s2.close()
+    asyncio.run(check_tasks())
+    finish(env2, ledger, status="not_started", executed=False)
+    # 3. Terminal usage recovery on a resumed session extracts exact delta totalNanoAiu from session.resume + session.shutdown.
+    fixture_provider(root, monkeypatch, "terminal_usage_recovery")
+    options = read_json(root / "fixture-provider.json")
+    (root / f"fixture-session-{preserved_sid}.json").write_text("{}", encoding="utf-8")
+    (root / f"fixture-session-usage-{preserved_sid}.json").write_text(
+        json.dumps({"totalNanoAiu": 50 * 1_000_000_000}), encoding="utf-8")
+    env3 = arm((root, replace(config, supervisor_review=None), record), ledger,
+               allowance=runtime.status(root)["budget"]["remaining_nano"],
+               reviewed=reviewed, preserved_session=preserved,
+               provider_command=provider.capabilities()["command"])
+    code3 = asyncio.run(provider.drive(env3, time.monotonic() + 60))
+    assert code3 == 1
+    usage3 = read_json(Path(env3.root) / "usage.json")
+    assert usage3["complete"] and usage3["totalNanoAiu"] == 12_000_000_000
+    assert usage3["sessions"][0]["usage"]["sessionBaselineNanoAiu"] == 50_000_000_000
+    assert usage3["sessions"][0]["usage"]["sessionCumulativeNanoAiu"] == 62_000_000_000
+    assert usage3["sessions"][0]["terminal_usage_evidence"]["start"]["sequence"] == 0
+    finish(env3, ledger, status="failed", executed=True)
+
+
+def test_native_multihop_preserved_session_delta_accounting_consultations_and_inspector(project, ledger, monkeypatch):
+    from labgoblin.inspection_evidence import Evidence
+    root, config, record = project
+    config = replace(config, model="model-free", timeout_seconds=180, max_ai_credits=300,
+                     coach=True, consultant=True, closure_critic=False,
+                     goal_review_interval_seconds=1,
+                     supervisor_review=supervisor.Schedule("09:00", "UTC", "2026-01-01"))
+    (root / "labgoblin.toml").write_text(config.toml(), encoding="utf-8")
+    fixture_provider(root, monkeypatch, "supervisor_review")
+    options = read_json(root / "fixture-provider.json")
+    options.update(supervisor_mode="foreground", cost=20_000_000_000,
+                   role_costs={"researcher": 20_000_000_000, "adviser": 10_000_000_000,
+                               "goal-review": 10_000_000_000, "coach": 10_000_000_000})
+    (root / "fixture-provider.json").write_text(json.dumps(options), encoding="utf-8")
+
+    # Hop 1: Fresh session pauses at scheduled review (spends 20 researcher credits).
+    with monkeypatch.context() as patch:
+        patch.setattr(supervisor.Schedule, "next_after", lambda *_: time.time() - .1)
+        run1 = runtime.run(root)
+    assert run1["status"] == "checkpointed" and run1["usage"]["totalNanoAiu"] == 20_000_000_000
+    sid1 = run1["metadata"]["provider"]["sessions"][0]["session_id"]
+
+    # Hop 2: Preserve session across scheduled review, pausing at the next scheduled review (+20 researcher credits).
+    with monkeypatch.context() as patch:
+        patch.setattr(supervisor.Schedule, "next_after", lambda *_: time.time() - .1)
+        run2 = runtime.run(root, resume=True, reviewed=run1["id"], session="preserve")
+    assert run2["status"] == "checkpointed"
+    s2_rec = run2["metadata"]["provider"]["sessions"][0]
+    assert s2_rec["session_id"] == sid1
+    assert s2_rec["usage"]["totalNanoAiu"] == 20_000_000_000
+    assert s2_rec["usage"]["sessionBaselineNanoAiu"] == 20_000_000_000
+    assert s2_rec["usage"]["sessionCumulativeNanoAiu"] == 40_000_000_000
+    assert runtime.status(root)["budget"]["used_nano"] == 40_000_000_000
+
+    # Hop 3: Preserve the SAME session again, exercising consultation + goal_review + stopping coach under cumulative limits!
+    (root / "labgoblin.toml").write_text(replace(config, supervisor_review=None).toml(), encoding="utf-8")
+    options.update(mode="consult", caller="researcher")
+    (root / "fixture-provider.json").write_text(json.dumps(options), encoding="utf-8")
+    run3 = runtime.run(root, resume=True, reviewed=run2["id"], session="preserve")
+    assert run3["status"] == "completed", run3
+    s3_rec = next(item for item in run3["metadata"]["provider"]["sessions"] if item["role"] == "researcher")
+    assert s3_rec["session_id"] == sid1
+    assert s3_rec["usage"]["sessionBaselineNanoAiu"] == 40_000_000_000
+    assert s3_rec["usage"]["sessionCumulativeNanoAiu"] == 40_000_000_000 + s3_rec["usage"]["totalNanoAiu"]
+    # Run 3 researcher gets 2 prompts (initial + closing challenge) = 40c, consult-0 = 10c, coach-0 + coach-1 = 20c -> 70c delta
+    assert s3_rec["usage"]["totalNanoAiu"] == 40_000_000_000
+    assert run3["usage"]["totalNanoAiu"] == 70_000_000_000
+    assert runtime.status(root)["budget"]["used_nano"] == 110_000_000_000
+    # Inspector session reader accepts the preserved researcher session_id on run3!
+    inspected = Evidence(root, record["id"]).session({"run": run3["id"], "role": "researcher"})
+    assert inspected["run"] == run3["id"] and inspected["events"][0]["type"] == "assistant.turn_start"
+    inspected_resume = Evidence(root, record["id"]).session(
+        {"run": run3["id"], "role": "researcher", "kind": "session.resume"})
+    assert inspected_resume["events"][0]["type"] == "session.resume"
+    # Verify RPC log used session.resume with cumulative maxAiCredits > 40!
+    rpcs = [json.loads(line) for line in (root / "fixture-rpc.jsonl").read_text(encoding="utf-8").splitlines()]
+    resumes = [item for item in rpcs if item["method"] == "session.resume"]
+    assert len(resumes) == 2 and all(item["session_id"] == sid1 for item in resumes)
+    assert resumes[0]["session_limits"]["maxAiCredits"] == 270.0  # 20 baseline + (280 remaining - 30 coach)
+    assert resumes[1]["session_limits"]["maxAiCredits"] == 270.0  # 40 baseline + (260 remaining - 30 coach)
