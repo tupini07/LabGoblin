@@ -10,6 +10,7 @@ from urllib.parse import parse_qs, urlsplit
 import webbrowser
 
 from labgoblin.inspection_evidence import Evidence
+from labgoblin.processes import print_json
 from labgoblin.protocol import UncertainExecution, integer, table
 from labgoblin.storage import canonical
 
@@ -181,8 +182,10 @@ class Handler(BaseHTTPRequestHandler):
 
 def serve(inspector, *, port=0, chat=False, open_browser=False):
     server = InspectionServer(inspector, port=port, chat=chat)
-    print(json.dumps({"inspector_url": server.url, "chat_enabled": chat,
-                      "history": str(inspector.root), "note": "Evidence is read-only; only human-approved ideas are published. Ctrl+C closes chat, not research"}), flush=True)
+    print_json({"inspector_url": server.url, "chat_enabled": chat,
+                "history": str(inspector.root),
+                "note": "Evidence is read-only; only human-approved ideas are published. Ctrl+C closes chat, not research"},
+               flush=True)
     try:
         if open_browser:
             webbrowser.open(server.url)

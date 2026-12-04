@@ -10,6 +10,7 @@ import sys
 from labgoblin import credits, runtime
 from labgoblin.config import Config
 from labgoblin.paths import machine_ledger_path
+from labgoblin.processes import print_json
 from labgoblin.protocol import UncertainExecution
 from labgoblin.scheduler import ResourceLedger
 from labgoblin.storage import read_text
@@ -292,7 +293,7 @@ def main(arguments=None):
                       "grants": ledger.rows(),
                       "note": "New runs share local hardware without resource reservations. "
                               "Legacy capacity and grants belong to their original runtimes."}
-        print(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False))
+        print_json(result, file=sys.stdout, indent=2)
         if (args.command == "run" and result["status"] != "completed"
                 and not (result["status"] == "checkpointed"
                          and result.get("metadata", {}).get("provider", {}).get("checkpoint_reason") == "supervisor_review")):
@@ -301,13 +302,12 @@ def main(arguments=None):
             return 1
         return 0
     except KeyboardInterrupt:
-        print(json.dumps({"error": ("Inspector closed; research was not stopped" if args.command == "inspect" else
-                                  "Cancellation requested; allow the owned worker to settle, then inspect status")}),
-              file=sys.stderr)
+        print_json({"error": ("Inspector closed; research was not stopped" if args.command == "inspect" else
+                              "Cancellation requested; allow the owned worker to settle, then inspect status")},
+                   file=sys.stderr)
         return 130
     except (OSError, ValueError, RuntimeError, sqlite3.Error, UncertainExecution) as error:
-        print(json.dumps({"error": {"type": type(error).__name__, "message": str(error)}},
-                         ensure_ascii=False), file=sys.stderr)
+        print_json({"error": {"type": type(error).__name__, "message": str(error)}}, file=sys.stderr)
         return 1
 
 

@@ -14,6 +14,7 @@ import uuid
 
 from labgoblin import checkins, consultation, credits, guidance
 from labgoblin.config import Config
+from labgoblin.processes import safe_print
 from labgoblin.protocol import LaunchEnvelope, integer, table, text
 from labgoblin.session_log import EventLog, page
 from labgoblin.storage import atomic_json, canonical, digest, excluded_name, progress_json, publish_bytes, publish_json, read_json
@@ -275,8 +276,7 @@ class Session:
                 "sequence": previous["sequence"] if previous else self.events.seen - 1,
             }
         if kind == "assistant.message" and data.content:
-            encoding = sys.stdout.encoding or "utf-8"
-            print(data.content.encode(encoding, errors="backslashreplace").decode(encoding), flush=True)
+            safe_print(data.content, file=sys.stdout, flush=True)
 
     async def start(self, *, tools=None, system="", audit=None, verify_tools=False):
         from copilot import PermissionMode, ToolSet
@@ -536,8 +536,8 @@ class Session:
                     try:
                         await self.metrics()
                     except (OSError, RuntimeError, TimeoutError) as error:
-                        print(f"Progress usage unavailable; final settlement is still required: {error}",
-                              file=sys.stderr, flush=True)
+                        safe_print(f"Progress usage unavailable; final settlement is still required: {error}",
+                                   file=sys.stderr, flush=True)
                     checkpoint()
                     last_metrics = time.monotonic()
                 await asyncio.sleep(0.2)
@@ -595,8 +595,10 @@ class Session:
             "session_id": self.id, "role": self.role, "prompt": self.turns,
             "attempt": attempt, "delay_seconds": delay, "error": prior_error, "at": time.time(),
         })
-        print(f"Transient model HTTP error on {self.role} prompt {self.turns} (attempt {attempt}/{len(MODEL_RETRY_DELAYS)}); "
-              f"retrying in {delay:.1f}s: {prior_error}", file=sys.stderr, flush=True)
+        safe_print(
+            f"Transient model HTTP error on {self.role} prompt {self.turns} (attempt {attempt}/{len(MODEL_RETRY_DELAYS)}); "
+            f"retrying in {delay:.1f}s: {prior_error}",
+            file=sys.stderr, flush=True)
         wake_at = time.monotonic() + delay
         while time.monotonic() < wake_at:
             if (Path(self.envelope.root) / "cancel").exists():

@@ -14,7 +14,7 @@ import uuid
 from labgoblin import closing, credits, guidance, payload, provider, research_environment
 from labgoblin.config import Config
 from labgoblin.paths import PROJECT_MARKERS, research_root
-from labgoblin.processes import background_options, bound_diagnostics, own_handle, process_state
+from labgoblin.processes import background_options, bound_diagnostics, own_handle, process_state, safe_print
 from labgoblin.protocol import (
     CONFIG_VERSION, LaunchEnvelope, LaunchReceipt, Resources, UncertainExecution, boolean, identifier, integer,
     number, require_version, table, text,
@@ -588,8 +588,8 @@ def run(project, *, resume=False, handoff=False, reviewed=None, session="fresh",
     try:
         automatic(project, result["id"])
     except (OSError, ValueError, RuntimeError) as error:
-        print(f"Skill extraction remains pending/unavailable: {type(error).__name__}: {error}",
-              file=sys.stderr, flush=True)
+        safe_print(f"Skill extraction remains pending/unavailable: {type(error).__name__}: {error}",
+                   file=sys.stderr, flush=True)
     return result
 
 
@@ -848,8 +848,8 @@ def worker_main(path, *, inspection=False):
                 metadata["archive"] = {"status": "completed"}
             except (OSError, ValueError, RuntimeError) as error:
                 metadata["archive"] = {"status": "failed", **provider.error_details("workspace archive", error)}
-                print(f"Workspace archival failed; research outcome is unchanged: {type(error).__name__}: {error}",
-                      file=sys.stderr, flush=True)
+                safe_print(f"Workspace archival failed; research outcome is unchanged: {type(error).__name__}: {error}",
+                           file=sys.stderr, flush=True)
     receipt = LaunchReceipt(envelope.id, envelope.digest, status, outcome["elapsed"], outcome["executed"],
                             returncode=outcome["returncode"], reason=reason, usage=usage, metadata=metadata)
     publish_json(root / "receipt.json", asdict(receipt))
@@ -858,6 +858,6 @@ def worker_main(path, *, inspection=False):
         from labgoblin.handoffs import automatic
         result = automatic(envelope)
         if result is not None and result["status"] != "completed":
-            print(f"Independent handoff {result['status']}: {result['reason']}", file=sys.stderr, flush=True)
+            safe_print(f"Independent handoff {result['status']}: {result['reason']}", file=sys.stderr, flush=True)
     return (0 if status == "completed" or status == "checkpointed" and
             metadata.get("provider", {}).get("checkpoint_reason") == "supervisor_review" else 1)

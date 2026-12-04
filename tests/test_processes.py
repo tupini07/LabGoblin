@@ -266,3 +266,134 @@ def test_open_shared_read_preserves_windows_nul_device_and_error_filename(tmp_pa
     with pytest.raises(FileNotFoundError) as exc_info:
         processes.open_shared_read(missing)
     assert exc_info.value.filename == os.fspath(missing)
+
+
+def test_cli_json_output_survives_cp1252_redirected_streams(monkeypatch):
+    import io
+    from labgoblin import cli
+
+    expected = {
+        "id": "baaf8564acdc452b81b8599fd9058c8e",
+        "status": "checkpointed",
+        "answer": "Phase 1 \u2192 Phase 2 (\u00b10.5%, \u226595 cm) \U0001f9ea",
+        "metadata": {"provider": {"checkpoint_reason": "supervisor_review"}},
+    }
+    raw_out = io.BytesIO()
+    raw_err = io.BytesIO()
+    out_wrapper = io.TextIOWrapper(raw_out, encoding="cp1252", errors="strict")
+    err_wrapper = io.TextIOWrapper(raw_err, encoding="cp1252", errors="strict")
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(cli.runtime, "run", lambda *args, **kwargs: expected)
+            patch.setattr(cli.sys, "stdout", out_wrapper)
+            patch.setattr(cli.sys, "stderr", err_wrapper)
+            code = cli.main(["run", "demo"])
+        out_wrapper.flush()
+        err_wrapper.flush()
+        wire = raw_out.getvalue()
+        assert code == 0
+        assert raw_err.getvalue() == b""
+        assert all(byte < 128 for byte in wire)
+        assert json.loads(wire.decode("utf-8")) == expected
+        assert json.loads(wire.decode("cp1252")) == expected
+
+        raw_err_2 = io.BytesIO()
+        err_wrapper_2 = io.TextIOWrapper(raw_err_2, encoding="cp1252", errors="strict")
+        try:
+            with monkeypatch.context() as patch:
+                def fail(_project):
+                    raise ValueError("Invalid transition A \u2192 B \U0001f9ea")
+                patch.setattr(cli.runtime, "status", fail)
+                patch.setattr(cli.sys, "stderr", err_wrapper_2)
+                err_code = cli.main(["status", "demo"])
+            err_wrapper_2.flush()
+            err_wire = raw_err_2.getvalue()
+            assert err_code == 1
+            assert all(byte < 128 for byte in err_wire)
+            assert json.loads(err_wire.decode("utf-8")) == {
+                "error": {"type": "ValueError", "message": "Invalid transition A \u2192 B \U0001f9ea"}
+            }
+        finally:
+            err_wrapper_2.close()
+    finally:
+        out_wrapper.close()
+        err_wrapper.close()
+
+
+def test_safe_print_survives_cp1252_and_strict_custom_streams():
+    import io
+
+    raw = io.BytesIO()
+    wrapper = io.TextIOWrapper(raw, encoding="cp1252", errors="strict")
+    try:
+        processes.safe_print("Diagnostic: A \u2192 B (\u2265 10) \U0001f9ea", file=wrapper, flush=True)
+        rendered = raw.getvalue().decode("cp1252")
+        assert "\\u2192" in rendered and "\\u2265" in rendered and "\\U0001f9ea" in rendered
+    finally:
+        wrapper.close()
+
+    class AsciiOnlyStream:
+        encoding = "utf-8"
+
+        def __init__(self):
+            self.chunks = []
+
+        def write(self, text):
+            text.encode("ascii")
+            self.chunks.append(text)
+            return len(text)
+
+        def flush(self):
+            pass
+
+    strict = AsciiOnlyStream()
+    processes.safe_print("Fallback \u2192 ok", file=strict, flush=True)
+    assert "Fallback \\u2192 ok" in "".join(strict.chunks)
+    strict_json = AsciiOnlyStream()
+    processes.print_json({"arrow": "\u2192", "emoji": "\U0001f9ea"}, file=strict_json, flush=True)
+    assert json.loads("".join(strict_json.chunks)) == {"arrow": "\u2192", "emoji": "\U0001f9ea"}
+
+
+def test_cli_subprocess_with_strict_cp1252_io_encoding(tmp_path):
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    env = dict(os.environ)
+    env.pop("PYTHONUTF8", None)
+    env["PYTHONIOENCODING"] = "cp1252:strict"
+    env["PYTHONPATH"] = repo_root + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+
+    project = tmp_path / "campaign"
+    ledger = tmp_path / "ledger.db"
+    draft = tmp_path / "note.md"
+    draft.write_text("# Heading A \u2192 B (\u00b11, \u22652) \U0001f9ea\n", encoding="utf-8")
+
+    init_proc = subprocess.run(
+        [sys.executable, "-X", "utf8=0", "-m", "labgoblin.cli", "init", str(project),
+         "--no-git", "--no-research-venv", "--no-operator", "--ledger", str(ledger)],
+        cwd=str(tmp_path),
+        capture_output=True,
+        env=env,
+        check=True,
+    )
+    assert json.loads(init_proc.stdout.decode("utf-8"))["id"]
+
+    title = "Transition A \u2192 B \u00b1 \u2265 \U0001f9ea"
+    pub_proc = subprocess.run(
+        [sys.executable, "-X", "utf8=0", "-m", "labgoblin.cli", "ideas", "publish", str(project),
+         "--file", str(draft), "--title", title],
+        cwd=str(tmp_path),
+        capture_output=True,
+        env=env,
+        check=True,
+    )
+    assert json.loads(pub_proc.stdout.decode("utf-8"))["revision"]
+
+    status_proc = subprocess.run(
+        [sys.executable, "-X", "utf8=0", "-m", "labgoblin.cli", "ideas", "status", str(project)],
+        cwd=str(tmp_path),
+        capture_output=True,
+        env=env,
+        check=True,
+    )
+    assert all(byte < 128 for byte in status_proc.stdout)
+    parsed = json.loads(status_proc.stdout.decode("utf-8"))
+    assert parsed["entries"][0]["title"] == title

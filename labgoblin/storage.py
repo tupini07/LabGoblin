@@ -11,7 +11,7 @@ import sys
 import tempfile
 import time
 
-from labgoblin.processes import open_shared_read, replace_file, unlink_file
+from labgoblin.processes import open_shared_read, replace_file, safe_print, unlink_file
 
 
 CONTROL_BYTES = 1024 * 1024
@@ -115,8 +115,8 @@ def atomic_json(path, value, *, durable=True, timeout=None):
         try:
             unlink_file(temporary, missing_ok=True)
         except PermissionError as cleanup_error:
-            print(f"Temporary control file cleanup deferred ({temporary}): {cleanup_error}",
-                  file=sys.stderr, flush=True)
+            safe_print(f"Temporary control file cleanup deferred ({temporary}): {cleanup_error}",
+                       file=sys.stderr, flush=True)
 
 
 def progress_json(path, value, *, warned=None, label="Progress snapshot"):
@@ -131,8 +131,8 @@ def progress_json(path, value, *, warned=None, label="Progress snapshot"):
             raise
         if isinstance(warned, set) and str(path) not in warned:
             warned.add(str(path))
-            print(f"{label} publication deferred; execution continues: {type(error).__name__}: {error}",
-                  file=sys.stderr, flush=True)
+            safe_print(f"{label} publication deferred; execution continues: {type(error).__name__}: {error}",
+                       file=sys.stderr, flush=True)
         return False
 
 

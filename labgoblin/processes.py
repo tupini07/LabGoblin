@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 import io
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -162,6 +163,40 @@ class BoundedDiagnostic(io.TextIOBase):
 def bound_diagnostics():
     sys.stdout = BoundedDiagnostic(sys.stdout.buffer)
     sys.stderr = BoundedDiagnostic(sys.stderr.buffer)
+
+
+def _is_utf8_stream(stream) -> bool:
+    encoding = getattr(stream, "encoding", None)
+    if encoding is None:
+        return isinstance(stream, io.StringIO) or not hasattr(stream, "buffer")
+    normalized = str(encoding).strip().lower().replace("-", "").replace("_", "")
+    return normalized in ("utf8", "utf8sig")
+
+
+def safe_print(text: str, *, file=None, flush: bool = False) -> None:
+    stream = sys.stdout if file is None else file
+    value = str(text)
+    encoding = getattr(stream, "encoding", None)
+    if encoding:
+        try:
+            value = value.encode(encoding, errors="backslashreplace").decode(encoding)
+        except LookupError:
+            value = value.encode("ascii", errors="backslashreplace").decode("ascii")
+    try:
+        print(value, file=stream, flush=flush)
+    except UnicodeEncodeError:
+        escaped = value.encode("ascii", errors="backslashreplace").decode("ascii")
+        print(escaped, file=stream, flush=flush)
+
+
+def print_json(value, *, file=None, indent=None, flush: bool = False) -> None:
+    stream = sys.stdout if file is None else file
+    ascii_only = not _is_utf8_stream(stream)
+    text = json.dumps(value, ensure_ascii=ascii_only, indent=indent, allow_nan=False)
+    try:
+        print(text, file=stream, flush=flush)
+    except UnicodeEncodeError:
+        print(json.dumps(value, ensure_ascii=True, indent=indent, allow_nan=False), file=stream, flush=flush)
 
 
 def own_handle(token: str) -> dict:

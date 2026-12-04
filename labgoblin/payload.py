@@ -8,7 +8,7 @@ import sys
 import time
 
 from labgoblin.storage import atomic_json, read_json
-from labgoblin.processes import BoundedSpool, temporary_directory
+from labgoblin.processes import BoundedSpool, safe_print, temporary_directory
 from labgoblin.protocol import PreExecutionError, UncertainExecution, argv, identifier, integer, number
 
 
@@ -346,8 +346,8 @@ def run_process(spec):
                         heartbeat["last_failure_elapsed"] = time.monotonic() - started
                         heartbeat["last_error"] = f"{type(error).__name__}: {str(error)[:4000]}"
                         if heartbeat["write_failures"] == 1:
-                            print("Heartbeat publication unavailable; process supervision continues: "
-                                  + heartbeat["last_error"], file=sys.stderr, flush=True)
+                            safe_print("Heartbeat publication unavailable; process supervision continues: "
+                                       + heartbeat["last_error"], file=sys.stderr, flush=True)
                     else:
                         heartbeat["last_success_elapsed"] = time.monotonic() - started
                 time.sleep(0.05)

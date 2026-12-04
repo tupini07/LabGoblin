@@ -8,7 +8,7 @@ import sys
 import time
 from pathlib import Path
 
-from labgoblin.processes import open_shared_read
+from labgoblin.processes import open_shared_read, safe_print
 from labgoblin.protocol import integer, text
 from labgoblin.storage import atomic_json, canonical, digest, progress_json
 
@@ -142,9 +142,9 @@ class EventLog:
         self.exhausted, self.exhaustion_reason = True, reason
         self.unindexed_from = sequence
         self.omitted[reason] = self.omitted.get(reason, 0) + 1
-        print(f"Session event retention stopped at sequence {sequence}: {reason}; "
-              "later events will be counted but not retained. Finalization records are separate.",
-              file=sys.stderr, flush=True)
+        safe_print(f"Session event retention stopped at sequence {sequence}: {reason}; "
+                   "later events will be counted but not retained. Finalization records are separate.",
+                   file=sys.stderr, flush=True)
 
     def checkpoint(self, *, best_effort=False, write=True):
         best_effort = best_effort or self._in_append
