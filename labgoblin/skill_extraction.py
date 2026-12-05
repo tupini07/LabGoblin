@@ -272,7 +272,8 @@ async def drive(envelope, deadline, *, client_factory=provider.client_for):
     session = provider.Session(envelope, "skill-extraction",
                                str(uuid.uuid5(uuid.UUID(envelope.id), "skill-extraction")),
                                envelope.allowance_nano, client_factory(envelope), deadline,
-                               purpose="skill-extraction")
+                               purpose="skill-extraction",
+                               client_factory=lambda: client_factory(envelope))
     evidence = EvidenceTools(Evidence(envelope.project, envelope.project_id), root / "evidence")
 
     progress_warned = set()

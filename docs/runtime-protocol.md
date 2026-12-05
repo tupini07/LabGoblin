@@ -147,12 +147,20 @@ contention; no availability guarantee or automatic retry is implied.
 All operations have a hard deadline. SDK shutdown grace fits inside it. Rotating
 stdout/stderr spools continue draining after retention fills; log pressure cannot
 disable cancellation or the deadline. Truncation and stream errors are explicit.
-When an upstream model HTTP transport/5xx/429 failure surfaces via `session.error`
-and the session settles cleanly to `session.idle` within 5 seconds, `Session.ask`
-performs up to five bounded backoff retries (15–180s, inside the session deadline
-and credit allowance) on the same session without inflating logical prompt counts,
-recording each retry under `transient-retry-<prompt>-<attempt>.json`; non-idle,
-quota/limit, hook, and local storage errors still fail closed immediately.
+When an upstream model HTTP transport/5xx/429 or transient authentication/token
+refresh failure (`Not authenticated. Please authenticate first.`, `token expired`,
+`401`) surfaces via `session.error` and the session settles cleanly to
+`session.idle` within 5 seconds, `Session.ask` performs up to five bounded
+backoff retries (15–180s, inside the session deadline and credit allowance) on
+the same session without inflating logical prompt counts, recording each retry
+under `transient-retry-<prompt>-<attempt>.json`; non-idle, quota/limit, hook,
+and local storage errors still fail closed immediately. Likewise, if a fresh or
+resumed session hits a transient authentication or JSON-RPC transport failure
+during `Session.start` (for example `models.list` returning `Not authenticated`)
+or `session.send` before dispatching work, `Session` retires any failed startup
+client, backs off up to four times (5–60s, checking cancellation and the hard
+deadline), and retries with a fresh `CopilotClient` subprocess (`startup-retry-<attempt>.json`
+/ `send-retry-<prompt>-<attempt>.json`).
 
 The process heartbeat and live usage/event-manifest progress snapshots are
 diagnostic, not ownership leases or final accounting. On Windows, bounded

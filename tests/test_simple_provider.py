@@ -241,6 +241,8 @@ class FakeClient:
             raise RuntimeError("Runtime unavailable")
 
     async def create_session(self, **options):
+        if self.script.get("create_auth_error"):
+            raise RuntimeError(self.script["create_auth_error"])
         self.session = FakeSession(options, self.script)
         return self.session
 
@@ -254,6 +256,8 @@ class FakeClient:
     async def list_models(self):
         if self.script.get("catalog_error"):
             raise RuntimeError("Model catalog unavailable")
+        if self.script.get("auth_error"):
+            raise RuntimeError(self.script["auth_error"])
         return self.script.get("models", [model_info()])
 
     async def stop(self):
@@ -954,4 +958,122 @@ def test_exhausted_transient_capi_retries_still_fail_closed(project, ledger, mon
     assert len(clients[0].session.prompts) == 3
     assert (Path(envelope.root) / "sessions" / "researcher" / "transient-retry-1-2.json").exists()
     assert read_json(Path(envelope.root) / "usage.json")["complete"] is True
+
+
+def test_coach_models_list_transient_auth_refusal_retries_with_fresh_client(project, ledger, monkeypatch):
+    from labgoblin.runtime import usage_record
+    monkeypatch.setattr(provider, "STARTUP_RETRY_DELAYS", (0.03, 0.03, 0.03))
+    root, config, record = project
+    envelope = arm((root, replace(config, model="model-free"), record), ledger, coach=True)
+    auth_err = (
+        "Copilot transport: JSON-RPC Error -32603: Request models.list failed with message: "
+        "Not authenticated. Please authenticate first."
+    )
+    result, clients, outcome = exercise(envelope, [
+        {},
+        {"decision": "continue"},
+        {"auth_error": auth_err},
+        {"create_auth_error": auth_err},
+        {"decision": "accept", "progress": "meaningful", "progress_reason": "Completed v10.6 checks"},
+    ])
+    assert result == 0 and outcome["status"] == "completed", outcome
+    assert len(clients) == 5
+    assert clients[2].stopped and clients[3].stopped
+    retry_1 = read_json(Path(envelope.root) / "sessions" / "coach-1" / "startup-retry-1.json")
+    retry_2 = read_json(Path(envelope.root) / "sessions" / "coach-1" / "startup-retry-2.json")
+    assert "Not authenticated" in retry_1["error"] and retry_1["attempt"] == 1
+    assert "Not authenticated" in retry_2["error"] and retry_2["attempt"] == 2
+    validated = usage_record(envelope, complete=True)
+    assert validated["complete"] is True
+
+
+def test_persistent_auth_refusal_exhausts_startup_retries_and_settles_zero_usage(project, ledger, monkeypatch):
+    monkeypatch.setattr(provider, "STARTUP_RETRY_DELAYS", (0.02, 0.02))
+    root, config, record = project
+    envelope = arm((root, replace(config, model="model-free"), record), ledger, coach=True)
+    auth_err = (
+        "Copilot transport: JSON-RPC Error -32603: Request models.list failed with message: "
+        "Not authenticated. Please authenticate first."
+    )
+    result, clients, outcome = exercise(envelope, [
+        {},
+        {"auth_error": auth_err},
+        {"auth_error": auth_err},
+        {"auth_error": auth_err},
+    ])
+    assert result == 1 and outcome["status"] == "review_unavailable", outcome
+    assert "Not authenticated. Please authenticate first." in outcome["reason"]
+    assert len(clients) == 4 and all(c.stopped for c in clients)
+    assert (Path(envelope.root) / "sessions" / "coach-0" / "startup-retry-2.json").exists()
+    coach_usage = read_json(Path(envelope.root) / "sessions" / "coach-0" / "usage.json")
+    assert coach_usage["complete"] is True and coach_usage["usage"]["totalNanoAiu"] == 0
+    assert read_json(Path(envelope.root) / "usage.json")["complete"] is True
+
+
+def test_mid_session_transient_auth_error_and_send_rpc_error_recover_in_place(project, ledger, monkeypatch):
+    from labgoblin.runtime import usage_record
+    monkeypatch.setattr(provider, "STARTUP_RETRY_DELAYS", (0.03, 0.03))
+    monkeypatch.setattr(provider, "MODEL_RETRY_DELAYS", (0.03, 0.03))
+    monkeypatch.setattr(provider, "MODEL_ERROR_IDLE_SECONDS", 0.5)
+    envelope = arm(project, ledger)
+    orig_send = FakeSession.send
+    calls = {"count": 0}
+    auth_rpc = "Copilot transport: JSON-RPC Error -32603: Not authenticated. Please authenticate first."
+
+    async def flaky_auth_send(self, prompt):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            raise RuntimeError(auth_rpc)
+        if calls["count"] == 2:
+            self.prompts.append(prompt)
+            self.used += 10 * credits.NANO
+            self.event("assistant.turn_start")
+            self.event("session.error", message="Not authenticated. Please authenticate first.", error_type="auth")
+            self.event("session.idle")
+            return
+        await orig_send(self, prompt)
+
+    monkeypatch.setattr(FakeSession, "send", flaky_auth_send)
+    result, clients, outcome = exercise(envelope, [{}])
+    assert result == 0 and outcome["status"] == "completed", outcome
+    assert calls["count"] == 3
+    assert "Not authenticated" in read_json(
+        Path(envelope.root) / "sessions" / "researcher" / "send-retry-1-1.json")["error"]
+    assert "Not authenticated" in read_json(
+        Path(envelope.root) / "sessions" / "researcher" / "transient-retry-1-1.json")["error"]
+    validated = usage_record(envelope, complete=True)
+    assert validated["sessions"][0]["prompts"] == 1
+
+
+def test_cancel_during_startup_auth_backoff_stops_without_spawning_retry_client(project, ledger, monkeypatch):
+    monkeypatch.setattr(provider, "STARTUP_RETRY_DELAYS", (5.0, 5.0))
+    root, config, record = project
+    envelope = arm((root, replace(config, model="model-free"), record), ledger)
+    auth_err = "Copilot transport: JSON-RPC Error -32603: Request models.list failed with message: Not authenticated."
+
+    async def cancel_soon():
+        await asyncio.sleep(0.1)
+        (Path(envelope.root) / "cancel").write_bytes(b"1")
+
+    clients = []
+
+    def factory(env, *, coach=False):
+        client = FakeClient({"auth_error": auth_err})
+        clients.append(client)
+        return client
+
+    async def run_with_cancel():
+        canceller = asyncio.create_task(cancel_soon())
+        try:
+            return await provider.drive(envelope, time.monotonic() + 60, client_factory=factory)
+        finally:
+            await canceller
+
+    t0 = time.monotonic()
+    code = asyncio.run(run_with_cancel())
+    elapsed = time.monotonic() - t0
+    outcome = read_json(Path(envelope.root) / "result.json")
+    assert code == 130 and outcome["status"] == "cancelled"
+    assert elapsed < 2.5
+    assert len(clients) == 1 and clients[0].stopped
 

@@ -25,8 +25,25 @@ GRACE_SECONDS = 30
 CLOSURE_CRITIC_SECONDS = 2 * 60 * 60
 ADJUDICATION_SECONDS = 10 * 60
 MAX_EVENT_BYTES = 1024 * 1024
+STARTUP_RETRY_DELAYS = (5.0, 15.0, 30.0, 60.0)
 MODEL_RETRY_DELAYS = (15.0, 30.0, 60.0, 120.0, 180.0)
 MODEL_ERROR_IDLE_SECONDS = 5.0
+_TRANSIENT_AUTH_MARKERS = (
+    "not authenticated",
+    "please authenticate",
+    "authentication failed",
+    "failed to authenticate",
+    "failed to refresh token",
+    "token expired",
+    "token refresh",
+    "http 401",
+    "status 401",
+    "401 unauthorized",
+)
+_TRANSIENT_RPC_MARKERS = (
+    "copilot transport",
+    "json-rpc error",
+)
 _TRANSIENT_MODEL_MARKERS = (
     "failed to get response from the ai model",
     "failed native model http request",
@@ -58,11 +75,30 @@ _TRANSIENT_CAUSE_MARKERS = (
 )
 
 
-def is_transient_model_error(message: str, *, is_limit: bool = False) -> bool:
+def is_transient_auth_error(message: str, *, is_limit: bool = False) -> bool:
     if is_limit or not message:
         return False
     low = message.lower()
+    return any(m in low for m in _TRANSIENT_AUTH_MARKERS)
+
+
+def is_transient_model_error(message: str, *, is_limit: bool = False) -> bool:
+    if is_limit or not message:
+        return False
+    if is_transient_auth_error(message, is_limit=is_limit):
+        return True
+    low = message.lower()
     return any(m in low for m in _TRANSIENT_MODEL_MARKERS) and any(c in low for c in _TRANSIENT_CAUSE_MARKERS)
+
+
+def is_transient_startup_error(error: BaseException) -> bool:
+    if isinstance(error, StopRequested) or not isinstance(error, (OSError, RuntimeError)):
+        return False
+    message = str(error)
+    if is_transient_model_error(message):
+        return True
+    low = message.lower()
+    return any(m in low for m in _TRANSIENT_RPC_MARKERS) and any(c in low for c in _TRANSIENT_CAUSE_MARKERS)
 
 
 def error_details(stage, error):
@@ -150,9 +186,11 @@ def validate_model(models, model_id, effort, purpose, *, images=False):
 
 
 class Session:
-    def __init__(self, envelope, role, session_id, allowance, client, deadline, *, purpose=None, resumed_from=None):
+    def __init__(self, envelope, role, session_id, allowance, client, deadline, *,
+                 purpose=None, resumed_from=None, client_factory=None):
         self.envelope, self.role, self.id, self.allowance = envelope, role, session_id, allowance
         self.client, self.deadline = client, deadline
+        self.client_factory = client_factory
         self.config = Config.parse(envelope.config, frozen=True)
         self.purpose = purpose if purpose is not None else ("coach" if role.startswith("coach-") else role)
         self.model = self.config.model_for(self.purpose)
@@ -278,7 +316,71 @@ class Session:
         if kind == "assistant.message" and data.content:
             safe_print(data.content, file=sys.stdout, flush=True)
 
+    async def _wait_retry_backoff(self, delay: float, stage: str) -> None:
+        wake_at = time.monotonic() + delay
+        while time.monotonic() < wake_at:
+            if (Path(self.envelope.root) / "cancel").exists():
+                raise StopRequested("cancelled", f"Operator cancellation requested during {stage}")
+            if time.monotonic() >= self.deadline - GRACE_SECONDS:
+                raise StopRequested("timed_out", f"{self.role} session deadline approaching during {stage}")
+            await asyncio.sleep(min(0.2, max(0.0, wake_at - time.monotonic())))
+
+    async def _retire_failed_startup_client(self) -> None:
+        created_session = self.session
+        self.session = None
+        self.model_snapshot = {}
+        self.usage = None
+        self.terminal_events.clear()
+        self.failure, self.failure_is_limit = "", False
+        if created_session is not None:
+            try:
+                await self.bounded(created_session.disconnect(), 5)
+            except (OSError, ValueError, RuntimeError, TimeoutError, ExceptionGroup):
+                pass
+            if self.resumed_from is None and hasattr(self.client, "delete_session"):
+                try:
+                    await self.bounded(self.client.delete_session(self.id), 5)
+                except (OSError, ValueError, RuntimeError, TimeoutError, ExceptionGroup):
+                    pass
+        try:
+            await self.bounded(self.client.stop(), 10)
+        except (OSError, ValueError, RuntimeError, TimeoutError, ExceptionGroup):
+            try:
+                await self.bounded(self.client.force_stop(), 3)
+            except (OSError, ValueError, RuntimeError, TimeoutError, ExceptionGroup):
+                pass
+
     async def start(self, *, tools=None, system="", audit=None, verify_tools=False):
+        retries = 0
+        while True:
+            try:
+                await self._start_once(tools=tools, system=system, audit=audit, verify_tools=verify_tools)
+                return
+            except (OSError, RuntimeError) as error:
+                if (self.sent or self.aborting or retries >= len(STARTUP_RETRY_DELAYS)
+                        or not is_transient_startup_error(error)):
+                    raise
+                delay = float(STARTUP_RETRY_DELAYS[retries])
+                if ((Path(self.envelope.root) / "cancel").exists()
+                        or time.monotonic() + delay >= self.deadline - GRACE_SECONDS):
+                    raise
+                attempt = retries + 1
+                retries = attempt
+                await self._retire_failed_startup_client()
+                publish_json(self.directory / f"startup-retry-{attempt}.json", {
+                    "run_id": self.envelope.id, "envelope_digest": self.envelope.digest,
+                    "session_id": self.id, "role": self.role, "attempt": attempt,
+                    "delay_seconds": delay, "error": str(error)[:4000], "at": time.time(),
+                })
+                safe_print(
+                    f"Transient Copilot startup/auth error on {self.role} "
+                    f"(attempt {attempt}/{len(STARTUP_RETRY_DELAYS)}); retrying in {delay:.1f}s: {error}",
+                    file=sys.stderr, flush=True)
+                await self._wait_retry_backoff(delay, "transient startup retry backoff")
+                if self.client_factory is not None:
+                    self.client = self.client_factory()
+
+    async def _start_once(self, *, tools=None, system="", audit=None, verify_tools=False):
         from copilot import PermissionMode, ToolSet
         from copilot.rpc import (PermissionDecisionDeniedByRules, PermissionDecisionUserNotAvailable,
                                  PermissionsSetModeRequest, RemoteEnableRequest, RemoteSessionMode)
@@ -400,7 +502,8 @@ class Session:
         initial = not self.model_snapshot
         if initial:
             self.model_snapshot = applied
-            publish_json(self.directory / "model.json", evidence)
+            model_path = self.directory / "model.json"
+            (atomic_json if model_path.exists() else publish_json)(model_path, evidence)
         expected = self.model if self.model != "auto" else self.model_snapshot.get("modelId")
         if (not expected or applied.get("modelId") != expected
                 or applied.get("reasoningEffort") != self.config.reasoning_effort):
@@ -489,6 +592,33 @@ class Session:
             self.complete = False
             raise
 
+    async def _send_prompt(self, text_prompt: str) -> None:
+        retries = 0
+        while True:
+            try:
+                await self.bounded(self.session.send(text_prompt))
+                return
+            except (OSError, RuntimeError) as error:
+                if (self.aborting or retries >= len(STARTUP_RETRY_DELAYS)
+                        or not is_transient_startup_error(error)):
+                    raise
+                delay = float(STARTUP_RETRY_DELAYS[retries])
+                if ((Path(self.envelope.root) / "cancel").exists()
+                        or time.monotonic() + delay >= self.deadline - GRACE_SECONDS):
+                    raise
+                attempt = retries + 1
+                retries = attempt
+                publish_json(self.directory / f"send-retry-{self.turns}-{attempt}.json", {
+                    "run_id": self.envelope.id, "envelope_digest": self.envelope.digest,
+                    "session_id": self.id, "role": self.role, "prompt": self.turns,
+                    "attempt": attempt, "delay_seconds": delay, "error": str(error)[:4000], "at": time.time(),
+                })
+                safe_print(
+                    f"Transient Copilot send/auth error on {self.role} prompt {self.turns} "
+                    f"(attempt {attempt}/{len(STARTUP_RETRY_DELAYS)}); retrying in {delay:.1f}s: {error}",
+                    file=sys.stderr, flush=True)
+                await self._wait_retry_backoff(delay, "transient send retry backoff")
+
     async def ask(self, prompt, checkpoint, *, idea_delivery=None, closure_delivery=None):
         if (Path(self.envelope.root) / "cancel").exists():
             raise StopRequested("cancelled", "Operator cancellation requested before the next prompt")
@@ -509,7 +639,7 @@ class Session:
             if notice:
                 prompt += "\n\n" + notice
         publish_bytes(self.directory / f"prompt-{self.turns}.txt", prompt.encode("utf-8"))
-        await self.bounded(self.session.send(prompt))
+        await self._send_prompt(prompt)
         if idea_delivery is not None:
             idea_delivery.submitted(self.turns, prompt)
         if closure_delivery is not None:
@@ -599,13 +729,7 @@ class Session:
             f"Transient model HTTP error on {self.role} prompt {self.turns} (attempt {attempt}/{len(MODEL_RETRY_DELAYS)}); "
             f"retrying in {delay:.1f}s: {prior_error}",
             file=sys.stderr, flush=True)
-        wake_at = time.monotonic() + delay
-        while time.monotonic() < wake_at:
-            if (Path(self.envelope.root) / "cancel").exists():
-                raise StopRequested("cancelled", "Operator cancellation requested during transient model retry backoff")
-            if time.monotonic() >= self.deadline - GRACE_SECONDS:
-                raise StopRequested("timed_out", f"{self.role} session deadline approaching during transient model retry backoff")
-            await asyncio.sleep(min(0.2, max(0.0, wake_at - time.monotonic())))
+        await self._wait_retry_backoff(delay, "transient model retry backoff")
         if self.role == "researcher":
             recovery = (
                 "A transient upstream model connection error interrupted your previous turn. "
@@ -626,7 +750,7 @@ class Session:
         self.idle.clear()
         self.observed_turn = False
         self.failure, self.answer, self.failure_is_limit = "", "", False
-        await self.bounded(self.session.send(recovery))
+        await self._send_prompt(recovery)
         return True
 
     async def set_allowance(self, allowance):
@@ -1061,7 +1185,8 @@ class Consultations:
                           self.client_factory(self.envelope, coach=True),
                           min(self.deadline, time.monotonic() + review_seconds,
                               deadline if deadline is not None else self.deadline),
-                          purpose="coach" if goal_review else purpose)
+                          purpose="coach" if goal_review else purpose,
+                          client_factory=lambda: self.client_factory(self.envelope, coach=True))
         self.sessions.append(adviser)
         audit = consultation.EvidenceAudit(adviser.directory, count_limited=not critic)
         system = guidance.CONSULTANT + (guidance.CLAIM_REVIEW if purpose == "claim_review" else "")
@@ -1225,7 +1350,8 @@ async def drive(envelope, deadline, *, client_factory=client_for):
     research_allowance = None if allowance is None else allowance - (credits.COACH_RESERVE if config.coach else 0)
     preserved = supervisor.preserved_binding(envelope, prompt)
     researcher = Session(envelope, "researcher", supervisor.researcher_session_id(envelope, prompt),
-                         research_allowance, client_factory(envelope), deadline, resumed_from=preserved)
+                         research_allowance, client_factory(envelope), deadline, resumed_from=preserved,
+                         client_factory=lambda: client_factory(envelope))
     sessions.append(researcher)
     if appointment:
         researcher.supervisor = supervisor.Meeting(researcher, appointment)
@@ -1314,7 +1440,8 @@ async def drive(envelope, deadline, *, client_factory=client_for):
                 critique = None
                 coach_id = str(uuid.uuid5(uuid.UUID(envelope.id), f"coach-{index}"))
                 coach = Session(envelope, f"coach-{index}", coach_id, review_allowance,
-                                client_factory(envelope, coach=True), deadline)
+                                client_factory(envelope, coach=True), deadline,
+                                client_factory=lambda: client_factory(envelope, coach=True))
                 sessions.append(coach)
                 status, reason = "review_unavailable", "Stopping review did not complete"
                 try:
@@ -1389,7 +1516,8 @@ async def drive(envelope, deadline, *, client_factory=client_for):
                         judge_allowance -= 2 * credits.MIN_SESSION
                     judge_role = f"adjudicator-{index}"
                     judge = Session(envelope, judge_role, str(uuid.uuid5(uuid.UUID(envelope.id), judge_role)),
-                                    judge_allowance, client_factory(envelope, coach=True), deadline, purpose="coach")
+                                    judge_allowance, client_factory(envelope, coach=True), deadline, purpose="coach",
+                                    client_factory=lambda: client_factory(envelope, coach=True))
                     sessions.append(judge)
                     try:
                         response = read_json(delivery.directory / "response.json")

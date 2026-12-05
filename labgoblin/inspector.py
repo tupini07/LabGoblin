@@ -381,7 +381,8 @@ async def drive(envelope, deadline, *, client_factory=provider.client_for):
     tools = EvidenceTools(evidence, root / "evidence")
     drafts = Drafts(evidence, root, envelope.id) if not handoff and prompt.get("idea_drafts_version") == 1 else None
     session = provider.Session(envelope, "inspector", str(uuid.UUID(envelope.id)), envelope.allowance_nano,
-                               client_factory(envelope, coach=True), deadline)
+                               client_factory(envelope, coach=True), deadline,
+                               client_factory=lambda: client_factory(envelope, coach=True))
     status, reason, answer = "completed", "", None
 
     progress_warned = set()
