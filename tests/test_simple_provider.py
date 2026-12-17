@@ -1077,3 +1077,108 @@ def test_cancel_during_startup_auth_backoff_stops_without_spawning_retry_client(
     assert elapsed < 2.5
     assert len(clients) == 1 and clients[0].stopped
 
+
+def test_assistant_idle_with_background_tasks_retries_transient_etimedout_and_resets_consecutive_budget(
+    project, ledger, monkeypatch
+):
+    from labgoblin.runtime import usage_record
+
+    monkeypatch.setattr(provider, "MODEL_RETRY_DELAYS", (0.03,))
+    monkeypatch.setattr(provider, "MODEL_ERROR_IDLE_SECONDS", 0.5)
+    envelope = arm(project, ledger)
+    orig_send = FakeSession.send
+    calls = {"count": 0}
+    etimedout_msg = (
+        "Execution failed: Failed to get response from the AI model; retried 5 times "
+        "(total retry wait time: 23.00 seconds) Last error: error sending request for url "
+        "(https://api.enterprise.githubcopilot.com/chat/completions): client error (Connect): "
+        "tcp connect error: deadline has elapsed [ETIMEDOUT]"
+    )
+
+    async def send_with_bg_tasks(self, prompt):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            self.prompts.append(prompt)
+            self.used += 10 * credits.NANO
+            self.event("assistant.turn_start")
+            self.event("session.error", message=etimedout_msg, error_type="network")
+            self.event("assistant.idle")
+            self.event("session.background_tasks_changed")
+            return
+        if calls["count"] == 2:
+            # Healthy progress before a later transient ETIMEDOUT must reset the 1-attempt consecutive budget!
+            self.prompts.append(prompt)
+            self.used += 10 * credits.NANO
+            self.event("assistant.turn_start")
+            self.event("tool.execution_start", toolName="powershell", toolCallId="bg-1")
+            self.event("tool.execution_complete", toolCallId="bg-1", success=True)
+            self.event("session.error", message=etimedout_msg, error_type="network")
+            self.event("assistant.idle")
+            return
+        await orig_send(self, prompt)
+
+    monkeypatch.setattr(FakeSession, "send", send_with_bg_tasks)
+    code, clients, outcome = exercise(envelope, [{}])
+    assert code == 0 and outcome["status"] == "completed", outcome
+    assert calls["count"] == 3
+    r_1 = read_json(Path(envelope.root) / "sessions" / "researcher" / "transient-retry-1-1.json")
+    r_2 = read_json(Path(envelope.root) / "sessions" / "researcher" / "transient-retry-1-2.json")
+    assert r_1["attempt"] == 1 and r_1["total_retry"] == 1
+    assert r_2["attempt"] == 1 and r_2["total_retry"] == 2
+    validated = usage_record(envelope, complete=True)
+    assert validated["complete"] is True and validated["sessions"][0]["prompts"] == 1
+
+
+def test_terminal_shutdown_recovers_usage_despite_trailing_background_tasks_changed(project, ledger, monkeypatch):
+    from datetime import datetime
+
+    envelope = arm(project, ledger)
+    start = FakeClient.create_session
+    bounded = provider.Session.bounded
+    metrics = provider.Session.metrics
+
+    async def create(self, **options):
+        session = await start(self, **options)
+        session.event("session.start", sessionId=options["session_id"], startTime="2026-12-16T20:46:17.483Z")
+        return session
+
+    async def send(self, prompt):
+        self.prompts.append(prompt)
+        self.used = 10 * credits.NANO
+        self.event("assistant.turn_start")
+
+    async def captured_metrics(self):
+        await metrics(self)
+        if self.sent:
+            self.session.event("session.error", message="Non-retryable model error", error_type="fatal")
+
+    async def no_idle(self):
+        self.aborted = True
+
+    async def disconnect(self):
+        self.event(
+            "session.shutdown",
+            shutdownType="routine",
+            sessionStartTime=round(datetime.fromisoformat("2026-12-16T20:46:17.483Z").timestamp() * 1000),
+            currentModel="auto",
+            totalNanoAiu=14 * credits.NANO,
+        )
+        self.event("session.background_tasks_changed")
+        self.event("session.background_tasks_changed")
+
+    async def short_wait(self, awaitable, seconds=10):
+        return await bounded(self, awaitable, 0.001 if self.aborting and seconds == 10 else seconds)
+
+    monkeypatch.setattr(FakeClient, "create_session", create)
+    monkeypatch.setattr(FakeSession, "send", send)
+    monkeypatch.setattr(FakeSession, "abort", no_idle)
+    monkeypatch.setattr(FakeSession, "disconnect", disconnect)
+    monkeypatch.setattr(provider.Session, "bounded", short_wait)
+    monkeypatch.setattr(provider.Session, "metrics", captured_metrics)
+
+    code, clients, result = exercise(envelope, [{}])
+    assert code == 1 and result["status"] == "failed"
+    usage = read_json(Path(envelope.root) / "usage.json")
+    assert usage["complete"] is True and usage["totalNanoAiu"] == 14 * credits.NANO
+
+

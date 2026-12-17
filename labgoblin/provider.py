@@ -27,7 +27,7 @@ ADJUDICATION_SECONDS = 10 * 60
 MAX_EVENT_BYTES = 1024 * 1024
 STARTUP_RETRY_DELAYS = (5.0, 15.0, 30.0, 60.0)
 MODEL_RETRY_DELAYS = (15.0, 30.0, 60.0, 120.0, 180.0)
-MODEL_ERROR_IDLE_SECONDS = 5.0
+MODEL_ERROR_IDLE_SECONDS = 15.0
 _TRANSIENT_AUTH_MARKERS = (
     "not authenticated",
     "please authenticate",
@@ -200,9 +200,11 @@ class Session:
         self.model_snapshot = {}
         self.session = None
         self.idle = asyncio.Event()
+        self.turn_idle = asyncio.Event()
         self.sent = False
         self.waiting = False
         self.observed_turn = False
+        self._healthy_turn_progress = False
         self.aborting = False
         self.checkins = None
         self.supervisor = None
@@ -276,10 +278,17 @@ class Session:
                 if not self.failure or self.failure_is_limit:
                     self.failure = f"Invalid supervisor activity evidence: {error}"
                     self.failure_is_limit = False
+        if kind == "assistant.turn_start" and not self.aborting:
+            self.turn_idle.clear()
         if kind in ("assistant.turn_start", "assistant.message"):
             self.observed_turn = True
+        if (kind in ("assistant.message", "tool.execution_start", "tool.execution_complete")
+                and not self.failure and not self.aborting):
+            self._healthy_turn_progress = True
         if kind == "assistant.message" and data.content:
             self.answer = data.content
+        if kind in ("session.idle", "assistant.idle") and (self.observed_turn or self.aborting or bool(self.failure)):
+            self.turn_idle.set()
         if kind == "session.idle" and (self.observed_turn or self.aborting or bool(self.failure)):
             self.idle.set()
         if (self.checkins and self.checkins.active_hook_id and not self.aborting
@@ -543,7 +552,8 @@ class Session:
             raise ValueError("Terminal usage requires one exact session start and shutdown")
         start_sequence = self.terminal_events[opening]["sequence"]
         end_sequence = self.terminal_events["session.shutdown"]["sequence"]
-        if not self.events.closed or not start_sequence < end_sequence == self.events.seen - 1:
+        if (not self.events.closed or not (start_sequence < end_sequence < self.events.seen)
+                or self.events.seen - 1 - end_sequence > 32):
             raise ValueError("Terminal usage requires the final event in a sealed owned log")
         binding = self.events.checkpoint()
 
@@ -558,6 +568,11 @@ class Session:
                 if offset is None:
                     return json.loads("".join(parts)), {"sequence": sequence, "sha256": result["sha256"]}
             raise ValueError("Terminal usage event exceeds the 64-KiB recovery bound")
+
+        for trailing_sequence in range(end_sequence + 1, self.events.seen):
+            trailing, _ = retained(trailing_sequence)
+            if trailing.get("type") != "session.background_tasks_changed":
+                raise ValueError("Terminal usage requires the final event in a sealed owned log")
 
         start, start_reference = retained(start_sequence)
         end, end_reference = retained(end_sequence)
@@ -630,7 +645,9 @@ class Session:
         if time.monotonic() >= self.deadline - GRACE_SECONDS:
             raise StopRequested("timed_out", f"{self.role} model verification left no time for another prompt and bounded shutdown")
         self.idle.clear()
+        self.turn_idle.clear()
         self.observed_turn = False
+        self._healthy_turn_progress = False
         self.failure, self.answer, self.failure_is_limit = "", "", False
         self.waiting, self.sent, self.complete = True, True, False
         self.turns += 1
@@ -645,6 +662,7 @@ class Session:
         if closure_delivery is not None:
             closure_delivery.submitted(self.turns, prompt)
         transient_retries = 0
+        total_transient_retries = 0
         last_metrics = 0
         while True:
             while not self.idle.is_set() or self.supervisor:
@@ -652,9 +670,15 @@ class Session:
                     raise StopRequested("cancelled", "Operator cancellation requested")
                 if time.monotonic() >= self.deadline - GRACE_SECONDS:
                     raise StopRequested("timed_out", f"{self.role} session deadline approaching; retaining shutdown time")
+                if self._healthy_turn_progress and transient_retries > 0 and not self.failure:
+                    transient_retries = 0
                 if self.failure or self.limit_reached:
-                    if await self._retry_transient_model_error(transient_retries, checkpoint):
+                    if self._healthy_turn_progress and transient_retries > 0:
+                        transient_retries = 0
+                    if await self._retry_transient_model_error(
+                            transient_retries, checkpoint, retry_seq=total_transient_retries + 1):
                         transient_retries += 1
+                        total_transient_retries += 1
                         continue
                     raise StopRequested("budget_exhausted" if (self.failure_is_limit or not self.failure) else "failed",
                                         self.failure or "Provider session credit limit reached")
@@ -671,10 +695,14 @@ class Session:
                     checkpoint()
                     last_metrics = time.monotonic()
                 await asyncio.sleep(0.2)
-            if (self.failure and not self.limit_reached
-                    and await self._retry_transient_model_error(transient_retries, checkpoint)):
-                transient_retries += 1
-                continue
+            if self.failure and not self.limit_reached:
+                if self._healthy_turn_progress and transient_retries > 0:
+                    transient_retries = 0
+                if await self._retry_transient_model_error(
+                        transient_retries, checkpoint, retry_seq=total_transient_retries + 1):
+                    transient_retries += 1
+                    total_transient_retries += 1
+                    continue
             break
         self.waiting = False
         answer = self.answer
@@ -694,18 +722,22 @@ class Session:
             raise RuntimeError("Copilot ended without a final response")
         return answer
 
-    async def _retry_transient_model_error(self, retries: int, checkpoint) -> bool:
+    async def _wait_any_idle(self) -> None:
+        while not (self.idle.is_set() or self.turn_idle.is_set()):
+            await asyncio.sleep(0.05)
+
+    async def _retry_transient_model_error(self, retries: int, checkpoint, *, retry_seq: int | None = None) -> bool:
         if (self.limit_reached or self.aborting or retries >= len(MODEL_RETRY_DELAYS)
                 or not is_transient_model_error(self.failure, is_limit=self.failure_is_limit)
                 or self.consultation_call_id is not None
                 or (self.checkins and self.checkins.active_hook_id)):
             return False
         idle_deadline = min(time.monotonic() + MODEL_ERROR_IDLE_SECONDS, self.deadline - GRACE_SECONDS)
-        while not self.idle.is_set() and time.monotonic() < idle_deadline:
+        while not (self.idle.is_set() or self.turn_idle.is_set()) and time.monotonic() < idle_deadline:
             if (Path(self.envelope.root) / "cancel").exists() or self.limit_reached or self.failure_is_limit:
                 return False
             await asyncio.sleep(0.1)
-        if not self.idle.is_set():
+        if not (self.idle.is_set() or self.turn_idle.is_set()):
             return False
         try:
             await self.metrics()
@@ -719,11 +751,13 @@ class Session:
         if time.monotonic() + delay >= self.deadline - GRACE_SECONDS:
             return False
         attempt = retries + 1
+        record_idx = retry_seq if retry_seq is not None else attempt
         prior_error = self.failure
-        publish_json(self.directory / f"transient-retry-{self.turns}-{attempt}.json", {
+        publish_json(self.directory / f"transient-retry-{self.turns}-{record_idx}.json", {
             "run_id": self.envelope.id, "envelope_digest": self.envelope.digest,
             "session_id": self.id, "role": self.role, "prompt": self.turns,
-            "attempt": attempt, "delay_seconds": delay, "error": prior_error, "at": time.time(),
+            "attempt": attempt, "total_retry": record_idx, "delay_seconds": delay,
+            "error": prior_error, "at": time.time(),
         })
         safe_print(
             f"Transient model HTTP error on {self.role} prompt {self.turns} (attempt {attempt}/{len(MODEL_RETRY_DELAYS)}); "
@@ -746,9 +780,11 @@ class Session:
                 "Complete your pending response now (recording any still-unrecorded required tool decision, "
                 "without repeating an already-recorded decision)."
             )
-        publish_bytes(self.directory / f"transient-retry-{self.turns}-{attempt}-prompt.txt", recovery.encode("utf-8"))
+        publish_bytes(self.directory / f"transient-retry-{self.turns}-{record_idx}-prompt.txt", recovery.encode("utf-8"))
         self.idle.clear()
+        self.turn_idle.clear()
         self.observed_turn = False
+        self._healthy_turn_progress = False
         self.failure, self.answer, self.failure_is_limit = "", "", False
         await self._send_prompt(recovery)
         return True
@@ -830,10 +866,11 @@ class Session:
                 if self.sent and not self.idle.is_set():
                     self.aborting = True
                     self.idle.clear()
+                    self.turn_idle.clear()
                     stage = "abort"
                     await self.bounded(self.session.abort(), 5)
                     stage = "wait for idle after abort"
-                    await self.bounded(self.idle.wait(), 10)
+                    await self.bounded(self._wait_any_idle(), 10)
                 if not self.complete:
                     stage = "final usage metrics"
                     await self.metrics()
