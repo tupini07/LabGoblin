@@ -30,9 +30,10 @@ Keep download/build/model caches project-local; retain dependency locks/versions
 model source/license/revision, relevant settings and useful checkpoints in ordinary
 research artifacts. Caches and the environment are not captured as research output.
 
-Local scientific models are not additional research agents. This authorization
-does not permit unmanaged agent/provider sessions, hosted model APIs, paid services,
-remote compute, unadmitted GPUs, private-data uploads or access to secrets.
+Local scientific models are not additional research agents. This local authorization
+alone does not permit agent/provider sessions or hosted model APIs, even in an
+experiment. It grants no paid services, remote compute, unadmitted GPUs,
+private-data uploads or access to secrets.
 Keep computation in the owned process tree. Do not replace the research Python or
 redirect its environment; changing packages there does not change the goal,
 evaluation criteria, input permissions, resource grant or execution deadline.
