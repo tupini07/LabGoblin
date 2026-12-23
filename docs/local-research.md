@@ -39,6 +39,22 @@ Explicit goal/instruction restrictions always take precedence. It does not grant
 hosted model calls, paid/remote compute, additional agents, unadmitted GPUs,
 private-data uploads, secrets access or changes to shared/system/harness software.
 
+**Models in the software under test.** The researcher can build and test a
+pipeline with a mock model client. A pipeline that uses a Copilot SDK agent to
+classify an input is not delegating research. Asking that agent to implement
+the pipeline or choose the next investigation is delegation, even through a
+script. The researcher's own subagent tools remain disabled.
+
+For live calls, record the operator's approval in the goal or project instructions:
+name the service and account, permitted inputs and spending limit. Keep the
+approval and allowance outside the research workspace too. Neither a signed-in
+CLI nor campaign credits authorize these calls. LabGoblin does not include them
+in its usage receipts or enforce their spending limit, even on the same account.
+Track usage separately and keep the experiment in the owned process tree within
+the execution deadline. Existing disclosure restrictions still apply.
+For existing projects, check `.github/copilot-instructions.md` for older
+restrictions before approving live calls. Upgrades do not rewrite that file.
+
 Use the recorded absolute scientific Python for commands and scoring, not bare
 `python` or the harness interpreter. Already-installed uv can target it with
 `uv pip --python ABSOLUTE_PYTHON`; alternatively use that Python's `-m ensurepip`

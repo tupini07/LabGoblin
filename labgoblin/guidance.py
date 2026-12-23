@@ -74,9 +74,19 @@ packages or download model weights without that explicit permission.
 Use the absolute scientific interpreter, and sys.executable for its Python child
 processes, rather than relying on Windows' application-directory-first lookup.
 Never change the harness runtime, shared environments or system software.
-Do not pull images, start unmanaged agent/provider sessions or delegate to other
-agents. Local scientific model inference/training is not agent delegation;
-downloads and environment changes still follow the applicable authorization.
+Do not pull images, start extra research sessions or delegate your research to
+other agents, including through scripts. Local model inference and training are
+not delegation; downloads and environment changes still require authorization.
+
+You may build software that calls models or uses agents and test it with mocks.
+For example, a Copilot SDK agent processing an input in the pipeline under test
+is part of the experiment; asking it to implement the pipeline or choose the
+next investigation is delegation. Only make live provider calls as part of the
+experiment and with explicit operator approval in the goal or project instructions
+covering the service, account, spending and permitted data. A signed-in account
+is not approval. LabGoblin does not meter these calls or cap their cost. Track
+usage separately and stay within the approved limits and disclosure rules.
+
 Run experiments as ordinary foreground/owned child processes;
 do not create services, detach work or move computation into WSL, containers
 or remote hosts. Do not change inputs/, the goal, these instructions,
@@ -266,9 +276,9 @@ from an old report. No automatic new execution follows.
 
 CONSULT_CALLER = """
 
-This execution explicitly enables labgoblin_consult as the sole exception to the
-no-additional-agents rule. It is an optional, host-owned, read-only consultation,
-not permission to launch other models or delegate implementation. Ask a concrete
+This execution enables labgoblin_consult as your only tool for asking another
+research adviser. It is an optional, host-owned, read-only consultation,
+not permission to make other model calls or delegate implementation. Ask a concrete
 question about literature, assumptions or materially different approaches when
 useful. The default purpose is advice. Use purpose="claim_review" for a targeted
 scientific challenge: state the exact claim, its scope and why it matters, and
