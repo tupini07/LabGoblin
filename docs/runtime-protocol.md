@@ -324,11 +324,29 @@ execution starts over; ordinary research files can span executions.
 
 Timed reviews sample the opening, a rotating interior page (one per half for
 strategic comparisons) and ending of `research-notes.md` and `report.md`.
+For a fixed file size both review types share one sequence of non-overlapping
+interior slots, alternating halves and cycling only after exhausting a half.
+The execution ID, file and half determine the starting positions. Small files
+can repeat; resizing a file can change slot boundaries.
 Each page is at most 1 KiB and counts against the same 128-read evidence audit.
 The host records exact read arguments and results, with offsets, file size,
 modification time and coverage in the request. Missing or inaccessible files
 are marked unavailable; detected changes discard that file's preview, not its
 audit trail. Sampling is neither chronological nor a snapshot of the workspace.
+
+Only timed reviewers get `labgoblin_review_headings`. It scans at most 512 KiB
+per request in either file, returning up to 32 Markdown `#` headings outside
+ordinary fenced code blocks. Optional `query` is a case-insensitive literal
+title substring (up to 128 characters). Titles show at most 192 source bytes;
+long lines exceeding a scan window can be skipped, with explicit coverage.
+Use the same path and query with `next_offset` even for empty pages. Cursors
+are local to this review; a detected file change requires restarting at zero.
+Read actual evidence with `labgoblin_read_evidence` at a heading's byte offset.
+Each retained page, including an empty search, consumes one existing read.
+`source` on new evidence records distinguishes `automatic_preview` from
+`tool_call`. Timed responses split `evidence_reads` into `automatic_preview_reads`
+and `reviewer_reads`; do not count previews as reviewer-initiated discovery.
+
 Advice is at most 4 KiB and remains nonbinding. It is returned as `additionalContext`
 in the same tool hook, not a queued prompt or new researcher conversation.
 Its `goal_review_timeout_seconds` defaults to 1800 seconds, including shutdown;

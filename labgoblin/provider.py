@@ -1254,8 +1254,7 @@ class Consultations:
         try:
             if goal_review:
                 context = args["review_context"]
-                previews = checkins.history_samples(
-                    self.envelope.project, context["number"], context["focus"] == "strategic", audit)
+                previews = checkins.history_samples(self.envelope.project, context["number"], self.envelope.id, audit)
             publish_json(adviser.directory / "request.json", {
                 "caller": caller.role, "caller_session_id": caller.id, "tool_call_id": call_id,
                 "purpose": purpose, "question": args["question"], "goal": self.prompt["goal"],
@@ -1264,11 +1263,13 @@ class Consultations:
                 **({"tool_call_id": None, "hook_id": call_id, "review_context": context} if goal_review else {}),
                 **closing_context, **timing})
             for path, preview in zip(args.get("evidence_paths", []), previews):
-                audit.record("labgoblin_read_evidence", {"path": path}, preview)
+                audit.record("labgoblin_read_evidence", {"path": path}, preview, automatic=True)
             tools = consultation.evidence_tools(self.envelope.project, audit=audit, images=purpose == "closure_critique")
             if evaluation is not None:
                 tools.append(evaluation.reader(audit))
             if goal_review:
+                from labgoblin.review_headings import headings_tool
+                tools.append(headings_tool(self.envelope.project, audit))
                 tools.append(checkins.trajectory_tool(caller, audit))
             await adviser.start(tools=tools, system=system, audit=None if goal_review else audit)
             brief = await adviser.ask(
@@ -1325,6 +1326,9 @@ class Consultations:
                 result = consultation.failure(self.fatal)
             outcome.update(requested_model=adviser.model, model=adviser.model_snapshot.get("modelId"),
                            reasoning_effort=adviser.model_snapshot.get("reasoningEffort"))
+            if goal_review:
+                outcome.update(evidence_reads=audit.count, automatic_preview_reads=audit.automatic_reads,
+                               reviewer_reads=audit.count - audit.automatic_reads)
             if result is None:
                 try:
                     if target.resolve() != resolved:

@@ -126,7 +126,10 @@ lead can be progress. Do not equate novelty or file churn with progress.
 
 Judge the evidence first, then revisit any previous advice: what held up,
 what changed, and where might that advice have been wrong? It was not an
-assignment. Look for counterexamples, failed controls and reasons a lead was
+assignment. Automatic excerpts are sparse. Use labgoblin_review_headings
+to browse or search titles in report.md and research-notes.md beyond the
+excerpts. Follow byte offsets with labgoblin_read_evidence; a title alone
+is not evidence. Look for counterexamples, failed controls and reasons a lead was
 shelved before recommending it. Check claims against original artifacts and
 later corrections. File position need not reflect chronology. Cite paths
 with sections or byte offsets, or event IDs; name consequential gaps in

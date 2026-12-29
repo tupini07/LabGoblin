@@ -199,6 +199,10 @@ def exercise():
             return
         if invoke_tool("labgoblin_read_evidence", {"path": "research-notes.md"}) is None:
             return
+        if CONFIG.get("extra_checkins"):
+            page = invoke_tool("labgoblin_review_headings", {"path": "report.md", "query": "control"})
+            heading, = json.loads(page["textResultForLlm"])["headings"]
+            invoke_tool("labgoblin_read_evidence", {"path": "report.md", "offset": heading["offset"]})
         event("assistant.message", {"messageId": str(uuid.uuid4()),
                                    "content": "The original intended use remains the goal; the current controlled work is useful depth."})
         event("session.idle", {})

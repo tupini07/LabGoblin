@@ -348,8 +348,12 @@ There is no automatic pivot, extra call or requirement to find a viable rival.
 
 The reviewer sees rotating excerpts from ordinary `research-notes.md` and
 `report.md` plus starting points for older events. These are **samples**, not
-a complete history or a ranking of discoveries. Reviewers should check original
-results, later corrections, failed controls and reasons for shelving ideas.
+a complete history or a ranking of discoveries. A timed reviewer can also
+browse Markdown `#` headings or search their titles in either file, then read
+the relevant sections by byte offset. This helps find both an earlier finding
+and a later correction without sending the entire report to the reviewer.
+The excerpts remain useful for unstructured files. Reviewers should check
+original results, failed controls and reasons for shelving ideas.
 Missing files are fine; no new notes format or progress checklist is required.
 
 The host checks elapsed time at an awaited pre-tool boundary, without sending

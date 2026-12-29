@@ -2,13 +2,14 @@
 
 import asyncio
 import json
+import math
 from pathlib import Path
 import time
 import uuid
 
 from labgoblin import consultation, credits, guidance
 from labgoblin.protocol import table
-from labgoblin.storage import publish_json
+from labgoblin.storage import digest, publish_json
 
 
 VERSION = 1
@@ -24,19 +25,33 @@ def enabled(prompt):
     return value == VERSION
 
 
-def _history_offsets(size, number, strategic):
-    """After the opening page, sample the interior and retain the ending."""
-    bands = 2 if strategic else 1
-    if size <= (bands + 2) * SAMPLE_BYTES:
+def _history_offsets(size, number, run_id, name):
+    """Alternate between file halves, exhausting each half before repeating."""
+    pages = 2 if number % STRATEGIC_INTERVAL == 0 else 1
+    if size <= (2 + pages) * SAMPLE_BYTES:
         return range(SAMPLE_BYTES, size, SAMPLE_BYTES)
-    # A golden-ratio step spreads even every fourth visit across each band.
-    fraction = (number * 0.61803398875) % 1
-    width = (size - 2 * SAMPLE_BYTES) // bands
-    start = SAMPLE_BYTES + int(fraction * (width - SAMPLE_BYTES))
-    return [start + band * width for band in range(bands)] + [size - SAMPLE_BYTES]
+    slots = size // SAMPLE_BYTES - 2
+    if slots == 1:
+        return [SAMPLE_BYTES, size - SAMPLE_BYTES]
+    # A single sequence prevents strategic samples from repeating progress
+    # samples. Each preceding strategic review consumed one additional page.
+    previous = number - 1 + (number - 1) // STRATEGIC_INTERVAL
+    offsets = []
+    for index in range(previous, previous + pages):
+        turn, half = divmod(index, 2)
+        start = half * ((slots + 1) // 2)
+        count = (slots + 1 - half) // 2
+        seed = int(digest([run_id, name, half]), 16)
+        # Spread samples out; a coprime stride visits every slot in the half.
+        stride = max(1, int(count * 0.61803398875))
+        while math.gcd(stride, count) != 1:
+            stride += 1
+        slot = (seed + turn * stride) % count
+        offsets.append((1 + start + slot) * SAMPLE_BYTES)
+    return sorted(offsets) + [size - SAMPLE_BYTES]
 
 
-def history_samples(project, number, strategic, audit):
+def history_samples(project, number, run_id, audit):
     """Charge every preview to the same read budget as reviewer-selected evidence."""
     def read(name, offset):
         args = {"path": name, "offset": offset, "limit": SAMPLE_BYTES}
@@ -45,7 +60,7 @@ def history_samples(project, number, strategic, audit):
             page = consultation.read_evidence(project, args)
         except (OSError, ValueError, RuntimeError):
             return None
-        audit.record("labgoblin_read_evidence", args, page)
+        audit.record("labgoblin_read_evidence", args, page, automatic=True)
         return page
 
     samples = []
@@ -56,7 +71,7 @@ def history_samples(project, number, strategic, audit):
             continue
         size = first["file_bytes"]
         pages = [first]
-        for offset in _history_offsets(size, number, strategic):
+        for offset in _history_offsets(size, number, run_id, name):
             page = read(name, offset)
             if page is None or any(page[key] != first[key] for key in ("path", "file_bytes", "modified_ns")):
                 samples.append({"path": name, "coverage": "Changed or unavailable; request fresh evidence."})

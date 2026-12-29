@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from labgoblin import checkins, consultation, credits, guidance, provider, runtime
+from labgoblin import checkins, consultation, credits, guidance, provider, review_headings, runtime
 from labgoblin.config import Config
 from labgoblin.inspection_evidence import Evidence
 from labgoblin.protocol import UncertainExecution
@@ -69,7 +69,8 @@ def test_mid_turn_review_coalesces_parallel_hooks_and_preserves_stopping(
     assert reviewer.options["system_message"]["content"] == guidance.GOAL_REVIEW
     assert reviewer.options["model"] == "model-free"
     assert {tool.name for tool in reviewer.options["tools"]["definitions"]} == {
-        "labgoblin_read_evidence", "labgoblin_list_evidence", "labgoblin_read_trajectory"}
+        "labgoblin_read_evidence", "labgoblin_list_evidence", "labgoblin_read_trajectory",
+        "labgoblin_review_headings"}
     assert reviewer.tool_results[0].result_type == "success"
     assert "assistant.turn_start" in reviewer.tool_results[0].text_result_for_llm
     assert reviewer.tool_results[1].result_type == "failure"
@@ -238,7 +239,7 @@ def test_history_sampling_rotates_without_crossing_evidence_or_audit_bounds(tmp_
     positions = set()
     for number in (1, 4, 8):
         before = audit.count
-        missing, report = checkins.history_samples(tmp_path, number, number != 1, audit)
+        missing, report = checkins.history_samples(tmp_path, number, "run-one", audit)
         assert "Unavailable" in missing["coverage"]
         assert "Partial" in report["coverage"]
         pages = report["pages"]
@@ -248,13 +249,14 @@ def test_history_sampling_rotates_without_crossing_evidence_or_audit_bounds(tmp_
         positions.add(pages[1]["offset"])
         for i, page in enumerate(pages, before):
             record = read_json(audit.directory / f"evidence-{i}.json")
+            assert record["source"] == "automatic_preview"
             assert record["arguments"]["offset"] == page["offset"]
             assert record["result"]["text"] == page["text"]
             assert page["text"].encode() == body[page["offset"]:page["offset"] + 1024]
     assert len(positions) == 3
     audit.count = consultation.MAX_READS - 1
     with pytest.raises(ValueError, match="retained reads"):
-        checkins.history_samples(tmp_path, 9, False, audit)
+        checkins.history_samples(tmp_path, 9, "run-one", audit)
 
 
 def test_history_sampling_discards_changed_pages_and_marks_gaps(tmp_path, monkeypatch):
@@ -270,9 +272,87 @@ def test_history_sampling_discards_changed_pages_and_marks_gaps(tmp_path, monkey
 
     monkeypatch.setattr(consultation, "read_evidence", changing)
     audit = consultation.EvidenceAudit(tmp_path / "audit")
-    missing, changed = checkins.history_samples(tmp_path, 1, False, audit)
+    missing, changed = checkins.history_samples(tmp_path, 1, "run-one", audit)
     assert "Unavailable" in missing["coverage"] and "Changed" in changed["coverage"]
     assert "pages" not in changed and audit.count == 2
+
+
+@pytest.mark.parametrize("size", [560_000, 3_280_046])
+def test_progress_and_strategic_samples_cover_distinct_bytes_per_execution(size):
+    def interiors(run):
+        return [offset for n in range(1, 33)
+                for offset in checkins._history_offsets(size, n, run, "report.md")[:-1]]
+
+    offsets = interiors("first")
+    assert offsets == interiors("first") and offsets != interiors("second")
+    assert len(offsets) == 40
+    starts = sorted([0, *offsets, size - 1024])
+    assert all(end - start >= 1024 for start, end in zip(starts, starts[1:]))
+
+
+def test_search_discovers_unsampled_lead_and_correction_with_exact_byte_pointers(tmp_path):
+    name = "report.md"
+    padding = ("plain \u03b1 text\r\n" * 8000).encode()
+    body = (padding + b"## 2026-01-03: Drift result\r\nPromising improvement.\r\n" + padding +
+            b"### Drift correction\r\nNegative control failed.\r\n" + padding)
+    (tmp_path / name).write_bytes(body)
+    audit = consultation.EvidenceAudit(tmp_path / "audit")
+    samples = checkins.history_samples(tmp_path, 4, "one", audit)
+    assert "Drift" not in json.dumps(samples)
+    tool = review_headings.headings_tool(tmp_path, audit)
+    result = tool.handler(SimpleNamespace(arguments={"path": name, "query": "dRiFT"}))
+    page = json.loads(result.text_result_for_llm)
+    assert page["next_offset"] is None
+    assert [item["offset"] for item in page["headings"]] == [body.index(b"## "), body.index(b"### ")]
+    for item, claim in zip(page["headings"], ["Promising improvement", "Negative control failed"]):
+        evidence = consultation.read_evidence(tmp_path, {"path": name, "offset": item["offset"]})
+        assert claim in evidence["text"]
+    assert audit.automatic_reads == 4 and audit.count == 5
+    assert read_json(audit.directory / "evidence-4.json")["source"] == "tool_call"
+
+
+def test_heading_cursor_handles_fences_long_lines_and_pages_without_hits(tmp_path, monkeypatch):
+    monkeypatch.setattr(review_headings, "SCAN_BYTES", 64)
+    monkeypatch.setattr(review_headings, "PAGE_TITLES", 1)
+    name = "research-notes.md"
+    body = (b"```python\n" + b"abc\n" * 16 + b"# not a title\n```\n" + b"x" * 180 +
+            b"\n# First\n## Second\n~~~\n# hidden\n~~~\n   ### End")
+    (tmp_path / name).write_bytes(body)
+    audit = consultation.EvidenceAudit(tmp_path / "audit")
+    tool = review_headings.headings_tool(tmp_path, audit)
+    titles, offset, skipped = [], 0, 0
+    while offset is not None:
+        result = tool.handler(SimpleNamespace(arguments={"path": name, "offset": offset}))
+        page = json.loads(result.text_result_for_llm)
+        assert 0 < page["scanned_bytes"] <= 64
+        assert page["next_offset"] is None or page["next_offset"] > offset
+        titles.extend(item["title"] for item in page["headings"])
+        skipped += page["oversize_lines_skipped"]
+        offset = page["next_offset"]
+    assert titles == ["First", "Second", "End"] and skipped == 1
+    assert audit.count > len(titles)
+
+
+def test_heading_tool_rejects_stale_and_forged_cursors_and_respects_audit(tmp_path):
+    audit = consultation.EvidenceAudit(tmp_path / "audit")
+    path = tmp_path / "report.md"
+    path.write_text("## Lead\n" * 100)
+    tool = review_headings.headings_tool(tmp_path, audit)
+
+    def call(**args):
+        return tool.handler(SimpleNamespace(arguments=args))
+
+    for name in ("../report.md", "other.md", ".labgoblin/report.md"):
+        assert call(path=name).result_type == "failure"
+    assert call(path=path.name, offset=1).result_type == "failure"
+    first = json.loads(call(path=path.name).text_result_for_llm)
+    cursor = first["next_offset"]
+    assert cursor and call(path=path.name, offset=cursor, query="changed").result_type == "failure"
+    path.write_text("## Replaced")
+    assert call(path=path.name, offset=cursor).result_type == "failure"
+    assert audit.count == 1
+    audit.count = consultation.MAX_READS
+    assert call(path=path.name).result_type == "failure"
 
 
 @pytest.mark.parametrize("configured,seconds,expected", [
@@ -500,7 +580,7 @@ def test_native_sdk_fourth_checkin_compares_history_in_same_call(project, ledger
     root, config, _ = project
     (root / "labgoblin.toml").write_text(replace(
         config, coach=True, goal_review_interval_seconds=1, timeout_seconds=180).toml(), encoding="utf-8")
-    (root / "report.md").write_text("Old lead\n" + "evidence\n" * 900 + "Failed control; lead shelved.")
+    (root / "report.md").write_text("## Old lead\n" + "evidence\n" * 900 + "## Failed control; lead shelved.")
     fixture_provider(root, monkeypatch, mode="goal_checkins")
     atomic_json(root / "fixture-provider.json", {**read_json(root / "fixture-provider.json"), "extra_checkins": 3})
     result = runtime.run(root)
@@ -525,7 +605,11 @@ def test_native_sdk_fourth_checkin_compares_history_in_same_call(project, ledger
             assert context["previous_advice"]["brief"] == prior["brief"]
             assert context["previous_advice"]["hook_id"] == prior["hook_id"]
         response = read_json(directory / session["role"] / "response.json")
-        assert response["evidence_reads"] == (6 if i < 3 else 7)
+        assert response["automatic_preview_reads"] == (4 if i < 3 else 5)
+        assert response["reviewer_reads"] == 4
+        assert response["evidence_reads"] == response["automatic_preview_reads"] + response["reviewer_reads"]
+        last_read = read_json(directory / session["role"] / f"evidence-{response['evidence_reads'] - 1}.json")
+        assert last_read["source"] == "tool_call" and last_read["result"]["text"].startswith("## Failed control")
     assert result["quiescent"] and not ledger.rows()
 
 
