@@ -338,6 +338,24 @@ vote. The researcher may adopt, adapt or reject them; productive depth and stayi
 the course remain legitimate. No status report, commit format or separate reply
 is required. Set `0` to disable these reviews without disabling stopping coaching.
 
+Each timed review asks what has actually been learned and what evidence would
+change the advice. It can reconsider the last successful timed review in this
+execution, including whether that advice was wrong. Every fourth successful
+review compares continuing the current investigation with revisiting the
+strongest earlier lead the reviewer can substantiate. A reviewer noticing
+diminishing returns can make that comparison sooner within the same call.
+There is no automatic pivot, extra call or requirement to find a viable rival.
+
+The reviewer sees rotating excerpts from ordinary `research-notes.md` and
+`report.md` plus starting points for older events. These are **samples**, not
+a complete history or a ranking of discoveries. A timed reviewer can also
+browse Markdown `#` headings or search their titles in either file, then read
+the relevant sections by byte offset. This helps find both an earlier finding
+and a later correction without sending the entire report to the reviewer.
+The excerpts remain useful for unstructured files. Reviewers should check
+original results, failed controls and reasons for shelving ideas.
+Missing files are fine; no new notes format or progress checklist is required.
+
 The host checks elapsed time at an awaited pre-tool boundary, without sending
 another researcher prompt, resetting its context or aborting running experiments.
 Intervals coalesce rather than accumulating missed meetings. Active consultation

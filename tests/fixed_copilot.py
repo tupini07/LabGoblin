@@ -199,6 +199,10 @@ def exercise():
             return
         if invoke_tool("labgoblin_read_evidence", {"path": "research-notes.md"}) is None:
             return
+        if CONFIG.get("extra_checkins"):
+            page = invoke_tool("labgoblin_review_headings", {"path": "report.md", "query": "control"})
+            heading, = json.loads(page["textResultForLlm"])["headings"]
+            invoke_tool("labgoblin_read_evidence", {"path": "report.md", "offset": heading["offset"]})
         event("assistant.message", {"messageId": str(uuid.uuid4()),
                                    "content": "The original intended use remains the goal; the current controlled work is useful depth."})
         event("session.idle", {})
@@ -216,6 +220,11 @@ def exercise():
         feedback = response.get("additionalContext", "")
         if "original intended use" not in feedback:
             raise ValueError(f"Goal feedback did not return before the first answer: {response}")
+        for _ in range(CONFIG.get("extra_checkins", 0)):
+            time.sleep(1.2)
+            response = invoke_pre_tool()
+            if not response or "original intended use" not in response.get("additionalContext", ""):
+                raise ValueError(f"Missing repeated goal feedback: {response}")
         (ROOT / "fixture-checkin-observed.json").write_text(json.dumps({
             "experiment_returncode": completed.returncode,
             "experiment_output": completed.stdout.strip(), "feedback": feedback}), encoding="utf-8")
@@ -617,7 +626,7 @@ while True:
         }
     elif method == "session.send":
         REQUESTS += 1
-        if ROLE == "inspector" or CONFIG.get("mode") in ("closing_challenge", "progress_reviews", "claim_review", "closure_critic", "operator_ideas", "supervisor_review"):
+        if ROLE in ("inspector", "goal-review") or CONFIG.get("mode") in ("closing_challenge", "progress_reviews", "claim_review", "closure_critic", "operator_ideas", "supervisor_review"):
             (ROOT / f"fixture-prompt-{SESSION}-{REQUESTS}.txt").write_text(params["prompt"], encoding="utf-8")
         result = {"messageId": str(uuid.uuid4())}
     else:

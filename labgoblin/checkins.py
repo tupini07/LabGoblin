@@ -2,17 +2,20 @@
 
 import asyncio
 import json
+import math
 from pathlib import Path
 import time
 import uuid
 
 from labgoblin import consultation, credits, guidance
 from labgoblin.protocol import table
-from labgoblin.storage import publish_json
+from labgoblin.storage import digest, publish_json
 
 
 VERSION = 1
 CHECKPOINT_SECONDS = 15 * 60
+STRATEGIC_INTERVAL = 4
+SAMPLE_BYTES = 1024
 
 
 def enabled(prompt):
@@ -20,6 +23,67 @@ def enabled(prompt):
     if value is not None and (type(value) is not int or value != VERSION):
         raise ValueError("Unsupported research check-in capability")
     return value == VERSION
+
+
+def _history_offsets(size, number, run_id, name):
+    """Alternate between file halves, exhausting each half before repeating."""
+    pages = 2 if number % STRATEGIC_INTERVAL == 0 else 1
+    if size <= (2 + pages) * SAMPLE_BYTES:
+        return range(SAMPLE_BYTES, size, SAMPLE_BYTES)
+    slots = size // SAMPLE_BYTES - 2
+    if slots == 1:
+        return [SAMPLE_BYTES, size - SAMPLE_BYTES]
+    # A single sequence prevents strategic samples from repeating progress
+    # samples. Each preceding strategic review consumed one additional page.
+    previous = number - 1 + (number - 1) // STRATEGIC_INTERVAL
+    offsets = []
+    for index in range(previous, previous + pages):
+        turn, half = divmod(index, 2)
+        start = half * ((slots + 1) // 2)
+        count = (slots + 1 - half) // 2
+        seed = int(digest([run_id, name, half]), 16)
+        # Spread samples out; a coprime stride visits every slot in the half.
+        stride = max(1, int(count * 0.61803398875))
+        while math.gcd(stride, count) != 1:
+            stride += 1
+        slot = (seed + turn * stride) % count
+        offsets.append((1 + start + slot) * SAMPLE_BYTES)
+    return sorted(offsets) + [size - SAMPLE_BYTES]
+
+
+def history_samples(project, number, run_id, audit):
+    """Charge every preview to the same read budget as reviewer-selected evidence."""
+    def read(name, offset):
+        args = {"path": name, "offset": offset, "limit": SAMPLE_BYTES}
+        audit.check()
+        try:
+            page = consultation.read_evidence(project, args)
+        except (OSError, ValueError, RuntimeError):
+            return None
+        audit.record("labgoblin_read_evidence", args, page, automatic=True)
+        return page
+
+    samples = []
+    for name in ("research-notes.md", "report.md"):
+        first = read(name, 0)
+        if first is None:
+            samples.append({"path": name, "coverage": "Unavailable; do not infer absence."})
+            continue
+        size = first["file_bytes"]
+        pages = [first]
+        for offset in _history_offsets(size, number, run_id, name):
+            page = read(name, offset)
+            if page is None or any(page[key] != first[key] for key in ("path", "file_bytes", "modified_ns")):
+                samples.append({"path": name, "coverage": "Changed or unavailable; request fresh evidence."})
+                break
+            pages.append(page)
+        else:
+            samples.append({
+                "path": first["path"], "file_bytes": size, "modified_ns": first["modified_ns"],
+                "coverage": "Partial; gaps between byte ranges." if size > len(pages) * SAMPLE_BYTES
+                            else "All bytes sampled; UTF-8 may split at boundaries.",
+                "pages": [{key: page[key] for key in ("offset", "text", "next_offset")} for page in pages]})
+    return samples
 
 
 def trajectory_tool(caller, audit):
@@ -62,6 +126,8 @@ class Checkins:
         self.next_review = time.monotonic() + self.interval
         self.notice_sent = False
         self.reviews_allowed = True
+        self.completed_reviews = 0
+        self.previous_advice = None
         self.active_hook_id = None
         self.lock = asyncio.Lock()
         self.directory = Path(caller.envelope.root) / "checkins"
@@ -119,7 +185,19 @@ class Checkins:
                     "session_id": caller.id, "prompt": caller.turns, "at": time.time(),
                     "hook_id": hook_id, "tool": request["toolName"],
                     "trigger": "elapsed_interval", "interval_seconds": self.interval})
-                args = {"purpose": "goal_review", "question": guidance.GOAL_REVIEW_QUESTION}
+                number = self.completed_reviews + 1
+                strategic = number % STRATEGIC_INTERVAL == 0
+                question = guidance.GOAL_COMPARISON if strategic else guidance.PROGRESS_REVIEW
+                observed = caller.events.seen
+                args = {"purpose": "goal_review", "question": guidance.GOAL_REVIEW_QUESTION + question,
+                        "review_context": {
+                            "number": number, "focus": "strategic" if strategic else "progress",
+                            "previous_advice": self.previous_advice,
+                            "observed_events": observed, "recent_offset": max(0, observed - 20000),
+                            "earlier_offsets": [0, observed // 3, 2 * observed // 3],
+                            "coverage": "Offsets are starting points in this execution, not inspected history. "
+                                        "Previous event_offset starts the interval since that review. "
+                                        "Use labgoblin_read_trajectory and check omissions."}}
                 self.active_hook_id = hook_id
                 self.pool.active = asyncio.create_task(self.pool.consult(
                     caller, hook_id, args, [], credits.COACH_RESERVE, hook=True,
@@ -134,6 +212,9 @@ class Checkins:
                 feedback = response.text_result_for_llm
                 if response.result_type == "success":
                     retained = json.loads(feedback)
+                    self.completed_reviews = number
+                    self.previous_advice = {"role": retained["adviser_role"], "brief": retained["brief"],
+                                            "event_offset": observed, "hook_id": hook_id}
                     feedback = retained["brief"] + "\nRetained review: " + retained["artifact"]
                 context_text = ("Scheduled goal review (advisory, not a stopping decision):\n" + feedback +
                                 "\nYou choose whether to adopt, adapt or reject this perspective. "

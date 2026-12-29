@@ -25,13 +25,18 @@ def failure(error):
     return ToolResult(result_type="failure", error=message, text_result_for_llm=message)
 
 
-def read_evidence(project, args, *, listing=False, image=False):
-    table(args, "read request", {"path"} if image else {"path", "offset", "limit"})
+def evidence_path(project, name):
     root = Path(project).resolve(strict=True)
-    path = inside(root, args.get("path", "."))
+    path = inside(root, name)
     relative = path.relative_to(root)
     if any(part.casefold() != "inputs" and excluded_name(part) for part in relative.parts):
         raise ValueError("Runtime state, credentials and environment files are not coach evidence or adviser context")
+    return path, relative
+
+
+def read_evidence(project, args, *, listing=False, image=False):
+    table(args, "read request", {"path"} if image else {"path", "offset", "limit"})
+    path, relative = evidence_path(project, args.get("path", "."))
     if image:
         from labgoblin.inspection_evidence import IMAGE_BYTES, bounded_bytes, image_type
         body = bounded_bytes(path, IMAGE_BYTES)
@@ -63,6 +68,7 @@ def read_evidence(project, args, *, listing=False, image=False):
         raise ValueError("Evidence changed while being read; request a fresh page")
     return {"text": body[:limit].decode("utf-8", errors="replace"),
             "next_offset": offset + limit if len(body) > limit else None,
+            "file_bytes": before.st_size, "modified_ns": before.st_mtime_ns,
             "path": str(relative), "offset": offset,
             "page_sha256": hashlib.sha256(body[:limit]).hexdigest(), "observed_at": time.time()}
 
@@ -141,6 +147,7 @@ class EvidenceAudit:
         self.directory = directory
         self.count_limited = count_limited
         self.count = 0
+        self.automatic_reads = 0
         self.images = 0
         self.pending_web = 0
         self.error = ""
@@ -153,8 +160,9 @@ class EvidenceAudit:
         if self.count_limited and image and self.images >= 8:
             raise ValueError("Evidence inspection is limited to eight retained images")
 
-    def record(self, name, args, result):
-        value = {"tool": name, "arguments": args, "result": result, "observed_at": time.time()}
+    def record(self, name, args, result, *, automatic=False):
+        value = {"tool": name, "arguments": args, "result": result, "observed_at": time.time(),
+                 "source": "automatic_preview" if automatic else "tool_call"}
         try:
             image = name == "labgoblin_read_image"
             self.check(image=image)
@@ -163,6 +171,7 @@ class EvidenceAudit:
                 raise ValueError(f"Consultation evidence result exceeds the {limit}-byte retention bound")
             publish_json(self.directory / f"evidence-{self.count}.json", value)
             self.count += 1
+            self.automatic_reads += int(automatic)
             self.images += int(image)
         except (OSError, ValueError) as error:
             self.error = f"Consultation evidence retention failed: {error}"
