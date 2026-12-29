@@ -63,6 +63,7 @@ def read_evidence(project, args, *, listing=False, image=False):
         raise ValueError("Evidence changed while being read; request a fresh page")
     return {"text": body[:limit].decode("utf-8", errors="replace"),
             "next_offset": offset + limit if len(body) > limit else None,
+            "file_bytes": before.st_size, "modified_ns": before.st_mtime_ns,
             "path": str(relative), "offset": offset,
             "page_sha256": hashlib.sha256(body[:limit]).hexdigest(), "observed_at": time.time()}
 

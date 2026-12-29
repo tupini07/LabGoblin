@@ -197,6 +197,84 @@ def test_settled_review_failure_returns_explicit_feedback_without_stopping(proje
     assert runtime.usage_record(envelope, complete=True)["totalNanoAiu"] == 50 * credits.NANO
 
 
+def test_failed_comparison_keeps_last_success_and_does_not_add_an_invocation(project, ledger, monkeypatch):
+    original = checkins.Checkins.before_tool
+
+    async def elapsed(self, request, context):
+        if self.caller.turns == 1:
+            self.next_review = 0
+        return await original(self, request, context)
+
+    monkeypatch.setattr(checkins.Checkins, "before_tool", elapsed)
+    envelope = arm(project, ledger, coach=True, checkins=True)
+    code, clients, outcome = exercise(envelope, [
+        {"pre_tools": ["read_file"] * 6},
+        {"answer": "First suggestion"}, {"answer": "Second suggestion"},
+        {"answer": "Recheck the negative control"}, {"answer": ""},
+        {"answer": "The control invalidated the older lead"}, {"answer": "Continue exploring"},
+        {"decision": "accept"}, {"decision": "accept"}])
+    assert code == 0, outcome
+    sessions = Path(envelope.root) / "sessions"
+    reviews = [read_json(sessions / f"goal-review-{i}" / "request.json") for i in range(6)]
+    contexts = [r["review_context"] for r in reviews]
+    assert [c["focus"] for c in contexts] == ["progress"] * 3 + ["strategic"] * 2 + ["progress"]
+    assert contexts[0]["previous_advice"] is None
+    assert contexts[3]["previous_advice"] == contexts[4]["previous_advice"]
+    assert contexts[4]["previous_advice"]["hook_id"] == reviews[2]["hook_id"]
+    assert contexts[5]["previous_advice"]["role"] == "goal-review-4"
+    assert "Recheck the negative control" in clients[5].session.prompts[0]
+    assert "Second suggestion" not in clients[5].session.prompts[0]
+    assert "The control invalidated the older lead" in clients[6].session.prompts[0]
+    assert len(clients) == 9 and len(outcome["reviews"]) == 2
+    assert len(clients[0].session.prompts) == 2
+    assert runtime.usage_record(envelope, complete=True)["totalNanoAiu"] == 100 * credits.NANO
+
+
+def test_history_sampling_rotates_without_crossing_evidence_or_audit_bounds(tmp_path):
+    body = b"Early result\n" + b"ordinary prose\n" * 40000 + b"Later counterexample"
+    (tmp_path / "report.md").write_bytes(body)
+    (tmp_path / "research-notes.md").mkdir()
+    audit = consultation.EvidenceAudit(tmp_path / "audit")
+    positions = set()
+    for number in (1, 4, 8):
+        before = audit.count
+        missing, report = checkins.history_samples(tmp_path, number, number != 1, audit)
+        assert "Unavailable" in missing["coverage"]
+        assert "Partial" in report["coverage"]
+        pages = report["pages"]
+        assert len(pages) == audit.count - before == (3 if number == 1 else 4)
+        assert pages[0]["text"].startswith("Early result")
+        assert pages[-1]["text"].endswith("Later counterexample")
+        positions.add(pages[1]["offset"])
+        for i, page in enumerate(pages, before):
+            record = read_json(audit.directory / f"evidence-{i}.json")
+            assert record["arguments"]["offset"] == page["offset"]
+            assert record["result"]["text"] == page["text"]
+            assert page["text"].encode() == body[page["offset"]:page["offset"] + 1024]
+    assert len(positions) == 3
+    audit.count = consultation.MAX_READS - 1
+    with pytest.raises(ValueError, match="retained reads"):
+        checkins.history_samples(tmp_path, 9, False, audit)
+
+
+def test_history_sampling_discards_changed_pages_and_marks_gaps(tmp_path, monkeypatch):
+    report = tmp_path / "report.md"
+    report.write_text("obsolete " * 500)
+    original = consultation.read_evidence
+
+    def changing(project, args):
+        page = original(project, args)
+        if not args["offset"]:
+            report.write_text("new version")
+        return page
+
+    monkeypatch.setattr(consultation, "read_evidence", changing)
+    audit = consultation.EvidenceAudit(tmp_path / "audit")
+    missing, changed = checkins.history_samples(tmp_path, 1, False, audit)
+    assert "Unavailable" in missing["coverage"] and "Changed" in changed["coverage"]
+    assert "pages" not in changed and audit.count == 2
+
+
 @pytest.mark.parametrize("configured,seconds,expected", [
     (None, 86400, 1800), (2400, 86400, 2400), (None, 1200, 1050),
 ])
@@ -416,6 +494,39 @@ def test_native_sdk_checkin_before_first_answer_and_owned_experiment_survives(
         "run": result["id"], "role": "goal-review-0"})
     assert view["events"] and not view["live"] and view["receipt_verified"]
     assert not ledger.rows()
+
+
+def test_native_sdk_fourth_checkin_compares_history_in_same_call(project, ledger, monkeypatch):
+    root, config, _ = project
+    (root / "labgoblin.toml").write_text(replace(
+        config, coach=True, goal_review_interval_seconds=1, timeout_seconds=180).toml(), encoding="utf-8")
+    (root / "report.md").write_text("Old lead\n" + "evidence\n" * 900 + "Failed control; lead shelved.")
+    fixture_provider(root, monkeypatch, mode="goal_checkins")
+    atomic_json(root / "fixture-provider.json", {**read_json(root / "fixture-provider.json"), "extra_checkins": 3})
+    result = runtime.run(root)
+    assert result["status"] == "completed", result
+    sessions = result["usage"]["sessions"]
+    assert [s["role"] for s in sessions] == [
+        "researcher", "goal-review-0", "goal-review-1", "goal-review-2", "goal-review-3", "coach-0", "coach-1"]
+    assert [s["prompts"] for s in sessions] == [2, 1, 1, 1, 1, 1, 1]
+    assert result["usage"]["totalNanoAiu"] == 80 * credits.NANO
+    directory = root / ".labgoblin" / "runs" / result["id"] / "sessions"
+    for i, session in enumerate(sessions[1:5]):
+        prompt = (root / f"fixture-prompt-{session['session_id']}-1.txt").read_text(encoding="utf-8")
+        request = read_json(directory / session["role"] / "request.json")
+        context = request["review_context"]
+        assert json.loads(prompt.splitlines()[-1]) == context
+        assert "Old lead" in prompt and "Failed control; lead shelved" in prompt
+        assert context["focus"] == ("progress" if i < 3 else "strategic")
+        assert ("broaden this same review" in prompt) == (i < 3)
+        assert "strongest earlier lead" in prompt
+        if i:
+            prior = read_json(directory / f"goal-review-{i-1}" / "response.json")
+            assert context["previous_advice"]["brief"] == prior["brief"]
+            assert context["previous_advice"]["hook_id"] == prior["hook_id"]
+        response = read_json(directory / session["role"] / "response.json")
+        assert response["evidence_reads"] == (6 if i < 3 else 7)
+    assert result["quiescent"] and not ledger.rows()
 
 
 @pytest.mark.parametrize("late_hook", [False, True])

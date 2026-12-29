@@ -314,6 +314,21 @@ It has curated workspace and original-researcher-event readers, optional qualifi
 evaluation reads, and no shell, public fetch, writes, recursion or stopping tool.
 Trajectory pages reuse the bounded indexed reader and retain exact read evidence,
 cursors and incomplete/live coverage; the recent offset is not a complete history.
+The review request records the focus, event navigation and at most one previous
+successful brief with its source hook, adviser role and starting event offset.
+This is untrusted context from the current execution, not a read of an editable
+consultation artifact. Every fourth success slot uses a strategic comparison;
+skips and failures neither advance the slot nor replace the previous advice.
+Progress reviews may compare earlier leads within the same invocation. A fresh
+execution starts over; ordinary research files can span executions.
+
+Timed reviews sample the opening, a rotating interior page (one per half for
+strategic comparisons) and ending of `research-notes.md` and `report.md`.
+Each page is at most 1 KiB and counts against the same 128-read evidence audit.
+The host records exact read arguments and results, with offsets, file size,
+modification time and coverage in the request. Missing or inaccessible files
+are marked unavailable; detected changes discard that file's preview, not its
+audit trail. Sampling is neither chronological nor a snapshot of the workspace.
 Advice is at most 4 KiB and remains nonbinding. It is returned as `additionalContext`
 in the same tool hook, not a queued prompt or new researcher conversation.
 Its `goal_review_timeout_seconds` defaults to 1800 seconds, including shutdown;

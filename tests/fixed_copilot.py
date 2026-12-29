@@ -216,6 +216,11 @@ def exercise():
         feedback = response.get("additionalContext", "")
         if "original intended use" not in feedback:
             raise ValueError(f"Goal feedback did not return before the first answer: {response}")
+        for _ in range(CONFIG.get("extra_checkins", 0)):
+            time.sleep(1.2)
+            response = invoke_pre_tool()
+            if not response or "original intended use" not in response.get("additionalContext", ""):
+                raise ValueError(f"Missing repeated goal feedback: {response}")
         (ROOT / "fixture-checkin-observed.json").write_text(json.dumps({
             "experiment_returncode": completed.returncode,
             "experiment_output": completed.stdout.strip(), "feedback": feedback}), encoding="utf-8")
@@ -617,7 +622,7 @@ while True:
         }
     elif method == "session.send":
         REQUESTS += 1
-        if ROLE == "inspector" or CONFIG.get("mode") in ("closing_challenge", "progress_reviews", "claim_review", "closure_critic", "operator_ideas", "supervisor_review"):
+        if ROLE in ("inspector", "goal-review") or CONFIG.get("mode") in ("closing_challenge", "progress_reviews", "claim_review", "closure_critic", "operator_ideas", "supervisor_review"):
             (ROOT / f"fixture-prompt-{SESSION}-{REQUESTS}.txt").write_text(params["prompt"], encoding="utf-8")
         result = {"messageId": str(uuid.uuid4())}
     else:
