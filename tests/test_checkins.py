@@ -198,7 +198,8 @@ def test_settled_review_failure_returns_explicit_feedback_without_stopping(proje
     assert runtime.usage_record(envelope, complete=True)["totalNanoAiu"] == 50 * credits.NANO
 
 
-def test_failed_comparison_keeps_last_success_and_does_not_add_an_invocation(project, ledger, monkeypatch):
+@pytest.fixture
+def due_each_tool(monkeypatch):
     original = checkins.Checkins.before_tool
 
     async def elapsed(self, request, context):
@@ -207,12 +208,38 @@ def test_failed_comparison_keeps_last_success_and_does_not_add_an_invocation(pro
         return await original(self, request, context)
 
     monkeypatch.setattr(checkins.Checkins, "before_tool", elapsed)
+
+
+def test_timed_reviews_deliver_observed_brief_sizes_in_full(project, ledger, due_each_tool):
     envelope = arm(project, ledger, coach=True, checkins=True)
+    sizes = [4002, 4044, 3763, 4143, 4196]
+    briefs = ["x" * size for size in sizes]
+    code, clients, outcome = exercise(envelope, [
+        {"pre_tools": ["read_file"] * len(briefs)},
+        *({"answer": brief} for brief in briefs),
+        {"decision": "accept"}, {"decision": "accept"}])
+    assert code == 0, outcome
+    for i, brief in enumerate(briefs):
+        assert brief in clients[0].session.hook_results[i]["additionalContext"]
+        directory = Path(envelope.root) / "sessions" / f"goal-review-{i}"
+        response = read_json(directory / "response.json")
+        assert response["brief"] == brief
+        assert brief in (Path(envelope.project) / response["artifact"]).read_text(encoding="utf-8")
+        context = read_json(directory / "request.json")["review_context"]
+        assert context["focus"] == ("strategic" if i == 3 else "progress")
+        if i:
+            assert context["previous_advice"]["brief"] == briefs[i - 1]
+
+
+def test_failed_comparison_keeps_last_success_and_does_not_add_an_invocation(project, ledger, due_each_tool):
+    envelope = arm(project, ledger, coach=True, checkins=True)
+    conclusion = "The control invalidated the older lead"
+    at_limit = conclusion.ljust(8190, ".") + "\u00e9"
     code, clients, outcome = exercise(envelope, [
         {"pre_tools": ["read_file"] * 6},
         {"answer": "First suggestion"}, {"answer": "Second suggestion"},
-        {"answer": "Recheck the negative control"}, {"answer": ""},
-        {"answer": "The control invalidated the older lead"}, {"answer": "Continue exploring"},
+        {"answer": "Recheck the negative control"}, {"answer": at_limit + "!"},
+        {"answer": at_limit}, {"answer": "Continue exploring"},
         {"decision": "accept"}, {"decision": "accept"}])
     assert code == 0, outcome
     sessions = Path(envelope.root) / "sessions"
@@ -225,7 +252,10 @@ def test_failed_comparison_keeps_last_success_and_does_not_add_an_invocation(pro
     assert contexts[5]["previous_advice"]["role"] == "goal-review-4"
     assert "Recheck the negative control" in clients[5].session.prompts[0]
     assert "Second suggestion" not in clients[5].session.prompts[0]
-    assert "The control invalidated the older lead" in clients[6].session.prompts[0]
+    assert "8192 bytes" in clients[0].session.hook_results[3]["additionalContext"]
+    assert at_limit in clients[0].session.hook_results[4]["additionalContext"]
+    assert contexts[5]["previous_advice"]["brief"] == at_limit
+    assert conclusion in clients[6].session.prompts[0]
     assert len(clients) == 9 and len(outcome["reviews"]) == 2
     assert len(clients[0].session.prompts) == 2
     assert runtime.usage_record(envelope, complete=True)["totalNanoAiu"] == 100 * credits.NANO
@@ -582,7 +612,9 @@ def test_native_sdk_fourth_checkin_compares_history_in_same_call(project, ledger
         config, coach=True, goal_review_interval_seconds=1, timeout_seconds=180).toml(), encoding="utf-8")
     (root / "report.md").write_text("## Old lead\n" + "evidence\n" * 900 + "## Failed control; lead shelved.")
     fixture_provider(root, monkeypatch, mode="goal_checkins")
-    atomic_json(root / "fixture-provider.json", {**read_json(root / "fixture-provider.json"), "extra_checkins": 3})
+    brief = "The original intended use remains the goal.".rjust(4196, "x")
+    atomic_json(root / "fixture-provider.json", {**read_json(root / "fixture-provider.json"),
+                                                "extra_checkins": 3, "goal_review_answer": brief})
     result = runtime.run(root)
     assert result["status"] == "completed", result
     sessions = result["usage"]["sessions"]
@@ -605,6 +637,7 @@ def test_native_sdk_fourth_checkin_compares_history_in_same_call(project, ledger
             assert context["previous_advice"]["brief"] == prior["brief"]
             assert context["previous_advice"]["hook_id"] == prior["hook_id"]
         response = read_json(directory / session["role"] / "response.json")
+        assert response["brief"] == brief
         assert response["automatic_preview_reads"] == (4 if i < 3 else 5)
         assert response["reviewer_reads"] == 4
         assert response["evidence_reads"] == response["automatic_preview_reads"] + response["reviewer_reads"]

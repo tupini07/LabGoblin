@@ -15,6 +15,7 @@ from labgoblin.storage import digest, publish_json
 VERSION = 1
 CHECKPOINT_SECONDS = 15 * 60
 STRATEGIC_INTERVAL = 4
+MAX_BRIEF = 8 * 1024
 SAMPLE_BYTES = 1024
 
 

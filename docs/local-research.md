@@ -336,7 +336,9 @@ original intended use, recent actual researcher events and ordinary evidence.
 It returns one or two observations/questions, not a method prescription or stop
 vote. The researcher may adopt, adapt or reject them; productive depth and staying
 the course remain legitimate. No status report, commit format or separate reply
-is required. Set `0` to disable these reviews without disabling stopping coaching.
+is required. Reviewers aim for about 500 words or fewer. The host rejects
+advice over 8 KiB of UTF-8 text rather than delivering a partial answer.
+Set `0` to disable these reviews without disabling stopping coaching.
 
 Each timed review asks what has actually been learned and what evidence would
 change the advice. It can reconsider the last successful timed review in this

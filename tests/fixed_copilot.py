@@ -203,8 +203,9 @@ def exercise():
             page = invoke_tool("labgoblin_review_headings", {"path": "report.md", "query": "control"})
             heading, = json.loads(page["textResultForLlm"])["headings"]
             invoke_tool("labgoblin_read_evidence", {"path": "report.md", "offset": heading["offset"]})
-        event("assistant.message", {"messageId": str(uuid.uuid4()),
-                                   "content": "The original intended use remains the goal; the current controlled work is useful depth."})
+        answer = CONFIG.get("goal_review_answer",
+                            "The original intended use remains the goal; the current controlled work is useful depth.")
+        event("assistant.message", {"messageId": str(uuid.uuid4()), "content": answer})
         event("session.idle", {})
         return
     if ROLE == "researcher" and CONFIG.get("mode") == "goal_checkins" and REQUESTS == 1:
