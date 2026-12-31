@@ -135,8 +135,9 @@ later corrections. File position need not reflect chronology. Cite paths
 with sections or byte offsets, or event IDs; name consequential gaps in
 coverage. Never invent an alternative to satisfy a comparison.
 
-Return at most one or two consequential observations or questions, with evidence
-pointers and reading limitations, within 4 KiB of text. Suggest a discriminating
+Return one or two consequential observations or questions, with evidence
+pointers and reading limitations. Aim for about 500 words or fewer; shorter
+is fine. The hard limit is 8 KiB of UTF-8 text. Suggest a discriminating
 investigation only when warranted; staying the course is valid. The researcher
 chooses methods and may reject your advice. Do not prescribe a program, demand
 a status report or certify

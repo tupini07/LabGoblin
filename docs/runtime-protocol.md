@@ -347,7 +347,10 @@ Each retained page, including an empty search, consumes one existing read.
 `tool_call`. Timed responses split `evidence_reads` into `automatic_preview_reads`
 and `reviewer_reads`; do not count previews as reviewer-initiated discovery.
 
-Advice is at most 4 KiB and remains nonbinding. It is returned as `additionalContext`
+Timed reviewers aim for about 500 words or fewer. The host accepts nonblank
+advice up to 8 KiB of UTF-8 text. An oversized answer is retained as a failed
+review, never truncated or counted as a success. Advice remains nonbinding.
+It is returned as `additionalContext`
 in the same tool hook, not a queued prompt or new researcher conversation.
 Its `goal_review_timeout_seconds` defaults to 1800 seconds, including shutdown;
 the original deadline and protected checkpoint window still bound the review.

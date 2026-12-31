@@ -1286,7 +1286,7 @@ class Consultations:
                  if stopping_response is not None else ""), self.checkpoint)
             if audit.error or audit.pending_web:
                 raise ValueError(audit.error or "Public fetch evidence has not settled")
-            brief_limit = 4096 if goal_review else consultation.MAX_BRIEF
+            brief_limit = checkins.MAX_BRIEF if goal_review else consultation.MAX_BRIEF
             if not brief.strip() or len(brief.encode()) > brief_limit:
                 raise ValueError(f"Adviser brief must be nonempty and fit within {brief_limit} bytes; retained answer is not a successful consultation")
             relative = Path("artifacts") / "consultations" / f"{self.envelope.id}-{role}.md"
